@@ -36,7 +36,9 @@ Build with `cargo build --release -p dwrc-cli`; the tool is `target/release/dwrc
 | `--trace-bios` | list the BIOS functions the game calls (table, number, count, first frame), also after `--serve`: run the same commands with and without the action you are curious about (saving, say) and compare |
 | `--dump-entry` | print the hardware state when the game's entry point is reached |
 | `--pcs` | sample where the CPU spends its time at the end of the run |
-| `--dump-ram FILE` | write main RAM (2 MiB from `0x80000000`) at the end of the run |
+| `--dump-ram FILE` | write main RAM (2 MiB from `0x80000000`, or 8 with `--ram-mib 8`) at the end of the run |
+| `--ram-mib 2\|8` | a retail console's RAM (default) or a development console's 8 MiB (also when a `--mod` asks for it) |
+| `--dump-textures DIR` | write each upload to video memory as a PNG the first time it is drawn, decoded with the palette it was drawn with, named as its replacement must be (see modding.md, *Replacement textures*) |
 | `--serve` | keep the console running under commands read from stdin (below) |
 
 **`--serve`** is for exploring a game step by step without rebooting it each

@@ -59,8 +59,12 @@ pub struct Stats {
 
 pub struct RecompEngine {
     backend: Backend,
-    /// Direct-mapped lookup for KSEG0 RAM (0x8000_0000..0x8020_0000).
+    /// Direct-mapped lookup for the first 2 MiB of KSEG0 RAM
+    /// (0x8000_0000..0x8020_0000); code anywhere else (a development
+    /// console's further 6 MiB too) is in `other`.
     ram_table: Vec<Option<Entry>>,
+    /// `Bus::ram_mask`, as of the last `run`.
+    ram_mask: u32,
     other: HashMap<u32, Entry>,
     /// Block start PCs per 4 KiB physical page, with their physical ranges.
     pages: HashMap<u32, Vec<(u32, u32, u32)>>,
@@ -104,6 +108,7 @@ impl RecompEngine {
         Self {
             backend,
             ram_table: vec![None; RAM_WORDS],
+            ram_mask: dwrc_psx::bus::RAM_SIZE as u32 - 1,
             other: HashMap::new(),
             pages: HashMap::new(),
             no_compile: HashSet::new(),
@@ -138,7 +143,8 @@ impl RecompEngine {
         let ps = mask_region(pc);
         let pe = mask_region(end.wrapping_sub(4)) + 4;
         if ps < 0x80_0000 {
-            let (s, e2) = (ps & 0x1F_FFFF, ((pe - 1) & 0x1F_FFFF) + 1);
+            let m = bus.ram_mask;
+            let (s, e2) = (ps & m, ((pe - 1) & m) + 1);
             let mut p = s >> 12;
             while p <= (e2 - 1) >> 12 {
                 bus.mark_code_page(p << 12);
@@ -162,6 +168,7 @@ impl RecompEngine {
     }
 
     pub fn flush_all(&mut self, bus: &mut Bus) {
+        self.ram_mask = bus.ram_mask;
         self.ram_table.iter_mut().for_each(|e| *e = None);
         self.other.clear();
         self.pages.clear();
@@ -346,7 +353,7 @@ impl RecompEngine {
 
     fn handle_invalidation(&mut self, bus: &mut Bus) {
         if let Some((start, len)) = bus.take_code_invalidation() {
-            self.invalidate_range(start & 0x1F_FFFF, len);
+            self.invalidate_range(start & self.ram_mask, len);
         }
     }
 
@@ -374,7 +381,7 @@ impl RecompEngine {
         }
         // Addresses that failed to compile may now hold different code.
         self.no_compile.retain(|pc| {
-            let a = mask_region(*pc) & 0x1F_FFFF;
+            let a = mask_region(*pc) & self.ram_mask;
             !(a >= start && a < end)
         });
     }
@@ -423,7 +430,7 @@ fn interpret_block(cpu: &mut Cpu, bus: &mut Bus, info: &BlockInfo) -> u64 {
 
 impl ExecEngine for RecompEngine {
     fn run(&mut self, cpu: &mut Cpu, bus: &mut Bus) {
-        if bus.hooks_version() != self.hooks_version {
+        if bus.hooks_version() != self.hooks_version || bus.ram_mask != self.ram_mask {
             self.hooks_version = bus.hooks_version();
             self.flush_all(bus);
         }
@@ -509,7 +516,7 @@ impl ExecEngine for RecompEngine {
     }
 
     fn invalidate(&mut self, start: u32, len: u32) {
-        self.invalidate_range(start & 0x1F_FFFF, len);
+        self.invalidate_range(start & self.ram_mask, len);
     }
 
     fn flush(&mut self, bus: &mut Bus) {

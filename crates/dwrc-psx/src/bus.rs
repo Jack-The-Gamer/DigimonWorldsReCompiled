@@ -12,7 +12,11 @@ use crate::timers::Timers;
 use crate::{HookAction, HookId, PcHook, VideoStandard};
 use std::collections::HashMap;
 
+/// A retail console's RAM.
 pub const RAM_SIZE: usize = 2 * 1024 * 1024;
+/// A development console's RAM (DTL-H2000 and friends): what mods may ask
+/// for with `[hardware] ram_mib = 8` (`Bus::set_ram_size`).
+pub const DEV_RAM_SIZE: usize = 8 * 1024 * 1024;
 pub const BIOS_SIZE: usize = 512 * 1024;
 pub const SCRATCH_SIZE: usize = 1024;
 
@@ -120,7 +124,11 @@ struct Hook {
 }
 
 pub struct Bus {
+    /// Main RAM: `RAM_SIZE` (a retail console, mirrored four times in the
+    /// 8 MiB window) or `DEV_RAM_SIZE` (a development console, no mirrors).
     pub ram: Box<[u8]>,
+    /// `ram.len() - 1`: physical RAM addresses are masked with it.
+    pub ram_mask: u32,
     pub scratch: Box<[u8]>,
     pub bios: Box<[u8]>,
     pub memctrl: [u32; 9],
@@ -149,8 +157,9 @@ pub struct Bus {
     exp1_time: AccessTime,
     exp2_time: AccessTime,
 
-    /// One bit per 4 KiB page of RAM that holds translated code.
-    pub code_pages: [u64; RAM_SIZE / 4096 / 64],
+    /// One bit per 4 KiB page of RAM that holds translated code (room for
+    /// the largest RAM, so the recompiler's inline check never changes).
+    pub code_pages: [u64; DEV_RAM_SIZE / 4096 / 64],
     invalidation: Invalidation,
 
     hook_bits: Box<[u64]>,
@@ -175,6 +184,7 @@ impl Bus {
         b[..n].copy_from_slice(&bios[..n]);
         let mut bus = Self {
             ram: vec![0u8; RAM_SIZE].into_boxed_slice(),
+            ram_mask: RAM_SIZE as u32 - 1,
             scratch: vec![0u8; SCRATCH_SIZE].into_boxed_slice(),
             bios: b,
             memctrl: [0; 9],
@@ -198,9 +208,9 @@ impl Bus {
             cdrom_time: AccessTime::default(),
             exp1_time: AccessTime::default(),
             exp2_time: AccessTime::default(),
-            code_pages: [0; RAM_SIZE / 4096 / 64],
+            code_pages: [0; DEV_RAM_SIZE / 4096 / 64],
             invalidation: Invalidation::default(),
-            hook_bits: vec![0u64; RAM_SIZE / 4 / 64].into_boxed_slice(),
+            hook_bits: vec![0u64; DEV_RAM_SIZE / 4 / 64].into_boxed_slice(),
             hooks: HashMap::new(),
             has_hooks: false,
             hooks_version: 0,
@@ -236,7 +246,9 @@ impl Bus {
         self.dma = Dma::new();
         self.timers = Timers::new();
         let (std, wide, ui, backdrops) = (self.gpu.standard, self.gpu.widescreen(), self.gpu.widescreen_ui(), self.gpu.widescreen_backdrops());
+        let (pack, dump) = self.gpu.texture_replacement();
         self.gpu = Gpu::new(std);
+        self.gpu.set_texture_replacement(pack, dump);
         self.gpu.set_widescreen_ui(ui);
         self.gpu.set_widescreen_backdrops(backdrops);
         self.gpu.set_widescreen(wide);
@@ -247,6 +259,33 @@ impl Bus {
         self.schedule(Event::Gpu, self.gpu.next_event_cycle(0));
         self.schedule(Event::Spu, crate::CYCLES_PER_SAMPLE * crate::spu::SAMPLES_PER_EVENT);
         self.update_next_event();
+    }
+
+    /// Fits the console with `bytes` of RAM: `RAM_SIZE` (retail) or
+    /// `DEV_RAM_SIZE` (a development console's 8 MiB, for mods that need
+    /// room the games never had). The RAM is cleared, so do this before
+    /// anything is loaded. A game sees no difference unless it uses
+    /// addresses past 2 MiB, which on a retail console are mirrors of the
+    /// first 2 MiB. Save states keep the size and only load into a console
+    /// with the same.
+    pub fn set_ram_size(&mut self, bytes: usize) {
+        assert!(bytes == RAM_SIZE || bytes == DEV_RAM_SIZE, "unsupported RAM size {bytes}");
+        if self.ram.len() != bytes {
+            self.ram = vec![0u8; bytes].into_boxed_slice();
+            self.ram_mask = bytes as u32 - 1;
+            self.clear_code_pages();
+            self.invalidation = Invalidation::default();
+            // Hooks are filed by physical address within the RAM.
+            let hooks = std::mem::take(&mut self.hooks);
+            self.hook_bits.fill(0);
+            for (phys, list) in hooks {
+                let p = phys & self.ram_mask;
+                let w = (p >> 2) as usize;
+                self.hook_bits[w / 64] |= 1 << (w % 64);
+                self.hooks.entry(p).or_default().extend(list);
+            }
+            self.hooks_version += 1;
+        }
     }
 
     fn recompute_timings(&mut self) {
@@ -396,7 +435,7 @@ impl Bus {
     }
 
     fn insert_hook(&mut self, vaddr: u32, hook: PcHook, once: bool) -> HookId {
-        let phys = mask_region(vaddr) & 0x1F_FFFF;
+        let phys = mask_region(vaddr) & self.ram_mask;
         let w = (phys >> 2) as usize;
         self.hook_bits[w / 64] |= 1 << (w % 64);
         let id = HookId(self.next_hook);
@@ -432,7 +471,7 @@ impl Bus {
         if phys >= 0x80_0000 {
             return false;
         }
-        let w = ((phys & 0x1F_FFFF) >> 2) as usize;
+        let w = ((phys & self.ram_mask) >> 2) as usize;
         self.hook_bits[w / 64] & (1 << (w % 64)) != 0
     }
 
@@ -442,7 +481,7 @@ impl Bus {
     /// these run wait for the next time `pc` is reached; hooks removed
     /// meanwhile don't run.
     pub fn run_hook(&mut self, cpu: &mut Cpu, pc: u32) -> HookAction {
-        let phys = mask_region(pc) & 0x1F_FFFF;
+        let phys = mask_region(pc) & self.ram_mask;
         let end = self.next_hook;
         let mut next = 0;
         while let Some((id, once, mut f)) = self.take_hook(phys, next, end) {
@@ -479,8 +518,8 @@ impl Bus {
         if phys as usize >= 0x80_0000 {
             return;
         }
-        let start = phys & 0x1F_FFFF;
-        let end = start.saturating_add(len.max(1)).min(RAM_SIZE as u32);
+        let start = phys & self.ram_mask;
+        let end = start.saturating_add(len.max(1)).min(self.ram_mask + 1);
         let mut p = start >> 12;
         let mut hit = false;
         while p <= (end - 1) >> 12 {
@@ -523,12 +562,12 @@ impl Bus {
     }
 
     pub fn mark_code_page(&mut self, phys: u32) {
-        let p = (phys & 0x1F_FFFF) >> 12;
+        let p = (phys & self.ram_mask) >> 12;
         self.code_pages[(p / 64) as usize] |= 1 << (p % 64);
     }
 
     pub fn clear_code_pages(&mut self) {
-        self.code_pages = [0; RAM_SIZE / 4096 / 64];
+        self.code_pages = [0; DEV_RAM_SIZE / 4096 / 64];
     }
 
     // ------------------------------------------------------------------
@@ -537,8 +576,8 @@ impl Bus {
     // ------------------------------------------------------------------
 
     #[inline(always)]
-    pub fn ram_index(phys: u32) -> usize {
-        (phys as usize) & (RAM_SIZE - 1)
+    pub fn ram_index(&self, phys: u32) -> usize {
+        (phys & self.ram_mask) as usize
     }
 
     /// Debug/peek read without side effects or timing (RAM, scratchpad, BIOS only).
@@ -554,7 +593,7 @@ impl Bus {
     pub fn peek8(&self, vaddr: u32) -> u8 {
         let p = mask_region(vaddr);
         match p {
-            0..=0x7F_FFFF => self.ram[Self::ram_index(p)],
+            0..=0x7F_FFFF => self.ram[self.ram_index(p)],
             0x1F80_0000..=0x1F80_03FF => self.scratch[(p & 0x3FF) as usize],
             0x1FC0_0000..=0x1FC7_FFFF => self.bios[(p & 0x7FFFF) as usize],
             _ => 0,
@@ -565,7 +604,7 @@ impl Bus {
         let p = mask_region(vaddr);
         match p {
             0..=0x7F_FFFF => {
-                self.ram[Self::ram_index(p)] = v;
+                self.ram[self.ram_index(p)] = v;
                 self.note_code_write(p, 1);
             }
             0x1F80_0000..=0x1F80_03FF => self.scratch[(p & 0x3FF) as usize] = v,
@@ -590,7 +629,7 @@ impl Bus {
 
     #[inline(always)]
     fn ram_read(&self, p: u32, w: Width) -> u32 {
-        let i = Self::ram_index(p);
+        let i = self.ram_index(p);
         let r = &self.ram;
         match w {
             Width::Byte => r[i] as u32,
@@ -601,13 +640,13 @@ impl Bus {
 
     #[inline(always)]
     fn ram_write(&mut self, p: u32, v: u32, w: Width) {
-        let i = Self::ram_index(p);
+        let i = self.ram_index(p);
         match w {
             Width::Byte => self.ram[i] = v as u8,
             Width::Half => self.ram[i..i + 2].copy_from_slice(&(v as u16).to_le_bytes()),
             Width::Word => self.ram[i..i + 4].copy_from_slice(&v.to_le_bytes()),
         }
-        if self.code_pages[(i >> 18) & 7] != 0 {
+        if self.code_pages[i >> 18] != 0 {
             self.note_code_write(p, w as u32);
         }
     }
@@ -949,19 +988,20 @@ impl Bus {
     fn dma_block(&mut self, port: Port) -> u32 {
         let ch = *self.dma.channel(port);
         let step: u32 = if ch.decrement() { 4u32.wrapping_neg() } else { 4 };
-        let mut addr = ch.base & 0x1F_FFFC;
+        let mask = self.ram_mask & !3;
+        let mut addr = ch.base & mask;
         let words = ch.transfer_words();
         let to_ram = !ch.from_ram();
         let start_addr = addr;
         for i in 0..words {
-            let cur = addr & 0x1F_FFFC;
+            let cur = addr & mask;
             if to_ram {
                 let v = match port {
                     Port::Otc => {
                         if i == words - 1 {
                             0x00FF_FFFF
                         } else {
-                            addr.wrapping_sub(4) & 0x1F_FFFF
+                            addr.wrapping_sub(4) & self.ram_mask
                         }
                     }
                     Port::Gpu => self.gpu.read_data(),
@@ -984,7 +1024,7 @@ impl Bus {
         }
         if to_ram && words > 0 {
             let (lo, len) = if ch.decrement() {
-                (addr.wrapping_add(4) & 0x1F_FFFC, words * 4)
+                (addr.wrapping_add(4) & mask, words * 4)
             } else {
                 (start_addr, words * 4)
             };
@@ -999,7 +1039,8 @@ impl Bus {
     }
 
     fn dma_linked_list(&mut self, port: Port) -> u32 {
-        let mut addr = self.dma.channel(port).base & 0x1F_FFFC;
+        let mask = self.ram_mask & !3;
+        let mut addr = self.dma.channel(port).base & mask;
         let mut total = 0u32;
         let mut guard = 0;
         loop {
@@ -1007,7 +1048,7 @@ impl Bus {
             let count = header >> 24;
             self.gpu.packet_addr = 0x8000_0000 | addr;
             for i in 0..count {
-                let a = (addr + 4 * (i + 1)) & 0x1F_FFFC;
+                let a = (addr + 4 * (i + 1)) & mask;
                 let v = u32::from_le_bytes(self.ram[a as usize..a as usize + 4].try_into().unwrap());
                 if port == Port::Gpu {
                     self.gpu.gp0(v);
@@ -1019,7 +1060,7 @@ impl Bus {
                 break;
             }
             self.gpu.packet_addr = 0;
-            addr = header & 0x1F_FFFC;
+            addr = header & mask;
             guard += 1;
             if guard > 0x10_0000 {
                 log::warn!("GPU linked list did not terminate");

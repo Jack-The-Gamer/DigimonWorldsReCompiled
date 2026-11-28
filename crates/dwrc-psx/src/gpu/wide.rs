@@ -642,6 +642,13 @@ impl Gpu {
     }
 
     /// Forgets what the canvases hold (after a save state load or a reset).
+    /// A save state was loaded: the side strips (and the shown VRAM of
+    /// texture replacement) start again from the console's VRAM.
+    pub fn after_state_load(&mut self) {
+        self.clear_widescreen();
+        self.replace_resync();
+    }
+
     pub fn clear_widescreen(&mut self) {
         if let Some(w) = &mut self.wide {
             w.canvases.clear();
@@ -657,7 +664,7 @@ impl Gpu {
     /// near an edge would be moved off its shadow with the HUD.
     pub fn add_wide_scene(&mut self, packet: u32) {
         let Some(w) = self.wide.as_mut().filter(|w| w.ui.is_some()) else { return };
-        let packet = 0x8000_0000 | (packet & 0x1F_FFFC);
+        let packet = 0x8000_0000 | (packet & 0x7F_FFFC);
         if !w.scene.iter().any(|(p, _)| *p == packet) && w.scene.len() < 64 {
             w.scene.push((packet, 0));
         }
@@ -682,7 +689,7 @@ impl Gpu {
     /// address) when the game draws it, if widescreen is on (see `Beside`).
     pub fn add_wide_beside(&mut self, packet: u32, b: Beside) {
         let Some(w) = &mut self.wide else { return };
-        let packet = 0x8000_0000 | (packet & 0x1F_FFFC);
+        let packet = 0x8000_0000 | (packet & 0x7F_FFFC);
         let [x, y, bw, bh] = b.rect;
         if b.texels.len() != (bw * bh) as usize || x + bw > VRAM_W as u32 || y + bh > VRAM_H as u32 {
             return;

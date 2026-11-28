@@ -134,6 +134,14 @@ impl Psx {
         self.bus.reset();
     }
 
+    /// Fits the console with `bus::RAM_SIZE` (retail) or `bus::DEV_RAM_SIZE`
+    /// (development console) bytes of RAM; see `Bus::set_ram_size`. Done
+    /// before the console starts.
+    pub fn set_ram_size(&mut self, bytes: usize) {
+        self.bus.set_ram_size(bytes);
+        self.engine.flush(&mut self.bus);
+    }
+
     pub fn insert_disc(&mut self, disc: Box<dyn dwrc_disc::SectorSource>, region: cdrom::DiscRegion) {
         self.bus.cdrom.insert_disc(disc, region);
     }
@@ -227,15 +235,14 @@ pub const SHELL_ENTRY: u32 = 0x8003_0000;
 
 /// Copies an executable into RAM and sets up registers like BIOS `Exec()`.
 pub fn sideload_exe(cpu: &mut Cpu, bus: &mut Bus, exe: &dwrc_disc::PsxExe) {
-    let base = exe.load_addr & 0x1F_FFFF;
+    let base = exe.load_addr;
     for (i, b) in exe.text.iter().enumerate() {
-        bus.ram[(base as usize + i) & (bus::RAM_SIZE - 1)] = *b;
+        let at = bus.ram_index(base.wrapping_add(i as u32));
+        bus.ram[at] = *b;
     }
-    if exe.bss_size != 0 {
-        let b = exe.bss_addr & 0x1F_FFFF;
-        for i in 0..exe.bss_size {
-            bus.ram[((b + i) as usize) & (bus::RAM_SIZE - 1)] = 0;
-        }
+    for i in 0..exe.bss_size {
+        let at = bus.ram_index(exe.bss_addr.wrapping_add(i));
+        bus.ram[at] = 0;
     }
     bus.note_code_write(exe.load_addr, exe.text.len() as u32);
     bus.cdrom.bios_boot_state();
@@ -278,6 +285,18 @@ impl Psx {
         if version != STATE_VERSION {
             return Err(format!("saved by another version of Re:Compiled (state format {version}, this one reads {STATE_VERSION})"));
         }
+        // The bus comes first, and RAM first in it (its length, then its bytes).
+        if let Some(ram) = body.get(4..8).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) {
+            if ram != self.bus.ram.len() && (ram == bus::RAM_SIZE || ram == bus::DEV_RAM_SIZE) {
+                let mib = |n: usize| n >> 20;
+                return Err(format!(
+                    "made with {} MiB of console RAM, and this game runs with {} MiB now (turn the mods that ask for 8 MiB {})",
+                    mib(ram),
+                    mib(self.bus.ram.len()),
+                    if ram > self.bus.ram.len() { "on" } else { "off" }
+                ));
+            }
+        }
         let before = self.save_state();
         let mut s = state::Sync::load(&body[4..]);
         self.sync_state(&mut s);
@@ -289,7 +308,7 @@ impl Psx {
         // RAM changed under the engine either way, and the widescreen side
         // strips belong to the pictures before.
         self.engine.flush(&mut self.bus);
-        self.bus.gpu.clear_widescreen();
+        self.bus.gpu.after_state_load();
         if ok {
             Ok(())
         } else {

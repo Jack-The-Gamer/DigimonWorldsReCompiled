@@ -72,11 +72,21 @@ pub enum StateRequest {
 
 /// Highest save state slot a script may use.
 pub const MAX_STATE_SLOT: u32 = 99;
+/// RAM a mod may keep with each save (`dwrc.save_ram`), in all.
+pub const MAX_SAVE_RAM: u32 = 1 << 20;
+/// Ranges a mod may keep with each save.
+pub const MAX_SAVE_RANGES: usize = 64;
 
 struct HostState {
     input_cbs: Vec<RegistryKey>,
     frame_cbs: Vec<RegistryKey>,
     key_cbs: Vec<RegistryKey>,
+    /// `dwrc.on_save` callbacks.
+    save_cbs: Vec<RegistryKey>,
+    /// RAM ranges kept with each save (`dwrc.save_ram`).
+    save_ram: Vec<(u32, u32)>,
+    /// Sounds played over the game's (`dwrc.audio`).
+    audio: crate::audio::Mixer,
     requests: Vec<StateRequest>,
     notices: Vec<String>,
     /// Images on screen (`dwrc.show_image`), in the order first shown.
@@ -97,6 +107,9 @@ impl HostState {
             input_cbs: Vec::new(),
             frame_cbs: Vec::new(),
             key_cbs: Vec::new(),
+            save_cbs: Vec::new(),
+            save_ram: Vec::new(),
+            audio: Default::default(),
             requests: Vec::new(),
             notices: Vec::new(),
             images: Vec::new(),
@@ -107,6 +120,97 @@ impl HostState {
             realtime_voices: 0,
         }
     }
+}
+
+/// `dwrc.audio`: WAV files from the mod folder played over the game's sound,
+/// on the host only (see `audio`).
+fn audio_table(lua: &Lua, state: &Arc<Mutex<HostState>>, script: &std::path::Path) -> mlua::Result<mlua::Table> {
+    let t = lua.create_table()?;
+    let root = script.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+    let root = root.canonicalize().unwrap_or(root);
+    // A .wav file inside the mod's folder, decoded once.
+    let sound = move |st: &Arc<Mutex<HostState>>, file: &str| -> mlua::Result<Arc<crate::audio::Sound>> {
+        let err = |m: String| mlua::Error::runtime(format!("dwrc.audio: {m}"));
+        let p = root.join(file).canonicalize().map_err(|_| err(format!("'{file}' not found in the mod folder")))?;
+        if !p.starts_with(&root) || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+            return Err(err(format!("'{file}' must be a .wav file in the mod folder")));
+        }
+        if let Some(s) = st.lock().unwrap().audio.cache.get(&p) {
+            return Ok(s.clone());
+        }
+        let s = Arc::new(crate::audio::load_wav(&p).map_err(|e| err(format!("{e:#}")))?);
+        st.lock().unwrap().audio.cache.insert(p, s.clone());
+        Ok(s)
+    };
+    let frames = |secs: Option<f64>| secs.map(|s| (s.max(0.0) * crate::audio::RATE as f64) as usize);
+    let (st, snd) = (state.clone(), sound.clone());
+    t.set(
+        "load",
+        lua.create_function(move |_, file: String| {
+            let s = snd(&st, &file)?;
+            Ok(s.frames() as f64 / crate::audio::RATE as f64)
+        })?,
+    )?;
+    let (st, snd) = (state.clone(), sound);
+    t.set(
+        "play",
+        lua.create_function(move |_, (name, file, opts): (String, String, Option<mlua::Table>)| {
+            let sound = snd(&st, &file)?;
+            let (mut looping, mut loop_from, mut volume, mut from) = (false, None, 1.0f32, None);
+            if let Some(o) = &opts {
+                looping = o.get::<Option<bool>>("loop")?.unwrap_or(false);
+                loop_from = frames(o.get::<Option<f64>>("loop_from")?);
+                volume = o.get::<Option<f32>>("volume")?.unwrap_or(1.0).clamp(0.0, 4.0);
+                from = frames(o.get::<Option<f64>>("from")?);
+            }
+            let mut s = st.lock().unwrap();
+            if !s.audio.streams.contains_key(&name) && s.audio.streams.len() >= crate::audio::MAX_STREAMS {
+                return Err(mlua::Error::runtime(format!("dwrc.audio: a mod may play at most {} sounds at once", crate::audio::MAX_STREAMS)));
+            }
+            let loop_from = if looping { Some(loop_from.unwrap_or(0)) } else { None };
+            s.audio.streams.insert(name, crate::audio::Stream { sound, pos: from.unwrap_or(0), loop_from, volume });
+            Ok(())
+        })?,
+    )?;
+    let st = state.clone();
+    t.set("stop", lua.create_function(move |_, name: Option<String>| {
+        let mut s = st.lock().unwrap();
+        match name {
+            Some(n) => {
+                s.audio.streams.remove(&n);
+            }
+            None => s.audio.streams.clear(),
+        }
+        Ok(())
+    })?)?;
+    let st = state.clone();
+    t.set("playing", lua.create_function(move |_, name: String| Ok(st.lock().unwrap().audio.streams.contains_key(&name)))?)?;
+    let st = state.clone();
+    t.set(
+        "position",
+        lua.create_function(move |_, name: String| Ok(st.lock().unwrap().audio.streams.get(&name).map(|s| s.pos as f64 / crate::audio::RATE as f64)))?,
+    )?;
+    let st = state.clone();
+    t.set(
+        "set_volume",
+        lua.create_function(move |_, (name, v): (String, f32)| {
+            if let Some(s) = st.lock().unwrap().audio.streams.get_mut(&name) {
+                s.volume = v.clamp(0.0, 4.0);
+            }
+            Ok(())
+        })?,
+    )?;
+    let st = state.clone();
+    t.set("mute_voices", lua.create_function(move |_, mask: i64| {
+        st.lock().unwrap().audio.mute_voices = (mask as u32) & 0xFF_FFFF;
+        Ok(())
+    })?)?;
+    let st = state.clone();
+    t.set("mute_cd", lua.create_function(move |_, on: bool| {
+        st.lock().unwrap().audio.mute_cd = on;
+        Ok(())
+    })?)?;
+    Ok(t)
 }
 
 /// Parses a `find` pattern: hex words, `?` = any digit. Returns (value, mask) per word.
@@ -168,6 +272,7 @@ fn button_from_name(s: &str) -> Option<Button> {
 impl UserData for Ctx<'_> {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_method("frame", |_, c, ()| Ok(c.frame));
+        m.add_method("ram_size", |_, c, ()| Ok(c.bus.ram.len()));
         m.add_method("read8", |_, c, a: u32| Ok(c.bus.peek8(a)));
         m.add_method("read16", |_, c, a: u32| Ok(c.bus.peek16(a)));
         m.add_method("read32", |_, c, a: u32| Ok(c.bus.peek32(a)));
@@ -533,6 +638,41 @@ impl ScriptHost {
             .map_err(le)?;
             let st = state.clone();
             api.set(
+                "on_save",
+                lua.create_function(move |lua, f: Function| {
+                    let key = lua.create_registry_value(f)?;
+                    st.lock().unwrap().save_cbs.push(key);
+                    Ok(())
+                })
+                .map_err(le)?,
+            )
+            .map_err(le)?;
+            let st = state.clone();
+            api.set(
+                "save_ram",
+                lua.create_function(move |_, (addr, len): (u32, u32)| {
+                    let err = |m: String| mlua::Error::runtime(format!("save_ram: {m}"));
+                    // KUSEG/KSEG0/KSEG1 RAM, within the largest RAM; checked
+                    // against the console's own when the save is written.
+                    let phys = addr & 0x1FFF_FFFF;
+                    if len == 0 || phys as u64 + len as u64 > dwrc_psx::bus::DEV_RAM_SIZE as u64 {
+                        return Err(err(format!("{addr:#010x} + {len} is not in RAM")));
+                    }
+                    let mut s = st.lock().unwrap();
+                    let total: u32 = s.save_ram.iter().map(|r| r.1).sum::<u32>() + len;
+                    if total > MAX_SAVE_RAM || s.save_ram.len() >= MAX_SAVE_RANGES {
+                        return Err(err(format!("a mod may keep at most {} KiB in {MAX_SAVE_RANGES} ranges with a save", MAX_SAVE_RAM >> 10)));
+                    }
+                    s.save_ram.push((addr, len));
+                    Ok(())
+                })
+                .map_err(le)?,
+            )
+            .map_err(le)?;
+            api.set("save_data", lua.create_table().map_err(le)?).map_err(le)?;
+            api.set("audio", audio_table(&lua, &state, path).map_err(le)?).map_err(le)?;
+            let st = state.clone();
+            api.set(
                 "on_key",
                 lua.create_function(move |lua, f: Function| {
                     let key = lua.create_registry_value(f)?;
@@ -846,6 +986,91 @@ impl ScriptHost {
             self.install_hooks(bus);
         }
         Ok(())
+    }
+
+    /// What this mod keeps with a save now: `dwrc.save_data` and its
+    /// `dwrc.save_ram` ranges (`None`: it keeps nothing).
+    pub fn per_save_data(&self, bus: &Bus) -> Option<crate::savedata::ModSaveData> {
+        let ranges = self.state.lock().unwrap().save_ram.clone();
+        let api: mlua::Table = self.lua.globals().get("dwrc").ok()?;
+        let data: serde_json::Value = api.get::<Value>("save_data").ok().and_then(|v| self.lua.from_value(v).ok()).unwrap_or(serde_json::Value::Null);
+        let empty = match &data {
+            serde_json::Value::Object(m) => m.is_empty(),
+            serde_json::Value::Array(a) => a.is_empty(),
+            serde_json::Value::Null => true,
+            _ => false,
+        };
+        if empty && ranges.is_empty() {
+            return None;
+        }
+        let ram = ranges
+            .iter()
+            .filter(|(a, n)| ((a & 0x1FFF_FFFF) as u64 + *n as u64) <= bus.ram.len() as u64)
+            .map(|&(a, n)| (a, crate::savedata::ModSaveData::pack(&(0..n).map(|k| bus.peek8(a.wrapping_add(k))).collect::<Vec<_>>())))
+            .collect();
+        Some(crate::savedata::ModSaveData { data, ram })
+    }
+
+    /// Tells the scripts about a save (`dwrc.on_save`). For a load, `data`
+    /// is what this mod kept with it: `dwrc.save_data` becomes its table
+    /// (an empty one without) and its RAM goes back before the callbacks run.
+    pub fn on_save(&mut self, cpu: &mut Cpu, bus: &mut Bus, frame: u64, event: &str, card: usize, file: &str, data: Option<&crate::savedata::ModSaveData>, found: bool) -> Result<()> {
+        let lua = &self.lua;
+        let le = |e: mlua::Error| anyhow!("{e}");
+        if event == "loaded" {
+            let api: mlua::Table = lua.globals().get("dwrc").map_err(le)?;
+            let t = match data.map(|d| lua.to_value(&d.data)) {
+                Some(Ok(v @ Value::Table(_))) => v,
+                _ => Value::Table(lua.create_table().map_err(le)?),
+            };
+            api.set("save_data", t).map_err(le)?;
+            for (addr, packed) in data.map(|d| &d.ram[..]).unwrap_or(&[]) {
+                let room = (bus.ram.len() as u64).saturating_sub((addr & 0x1FFF_FFFF) as u64).min(MAX_SAVE_RAM as u64) as usize;
+                match crate::savedata::ModSaveData::unpack(packed, room) {
+                    Some(bytes) => {
+                        for (k, b) in bytes.iter().enumerate() {
+                            bus.poke8(addr.wrapping_add(k as u32), *b);
+                        }
+                        bus.note_code_write(*addr, bytes.len() as u32);
+                    }
+                    None => log::warn!("[{}] side file RAM at {addr:#010x} does not fit this console", self.id),
+                }
+            }
+        }
+        let fns = {
+            let st = self.state.lock().unwrap();
+            st.save_cbs.iter().map(|k| lua.registry_value::<Function>(k)).collect::<mlua::Result<Vec<_>>>().map_err(le)?
+        };
+        if !fns.is_empty() {
+            let info = lua.create_table().map_err(le)?;
+            info.set("event", event).map_err(le)?;
+            info.set("card", card as u32 + 1).map_err(le)?;
+            info.set("file", file).map_err(le)?;
+            info.set("found", found).map_err(le)?;
+            lua.scope(|scope| {
+                let ctx = scope.create_userdata(Ctx { cpu, bus: &mut *bus, frame })?;
+                for f in &fns {
+                    f.call::<()>((&ctx, info.clone()))?;
+                }
+                Ok(())
+            })
+            .map_err(le)?;
+        }
+        if self.state.lock().unwrap().exec_hooks.len() > self.installed.len() {
+            self.install_hooks(bus);
+        }
+        Ok(())
+    }
+
+    /// Adds this mod's sounds to `out` (see `ModRuntime::mix_audio`).
+    pub fn mix_audio(&mut self, out: &mut [i16]) {
+        self.state.lock().unwrap().audio.mix(out);
+    }
+
+    /// The game sound this mod leaves out of what is heard: voices, CD audio.
+    pub fn audio_mutes(&self) -> (u32, bool) {
+        let s = self.state.lock().unwrap();
+        (s.audio.mute_voices, s.audio.mute_cd)
     }
 
     /// Save state requests made since the last call, in order.

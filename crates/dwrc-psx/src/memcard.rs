@@ -12,10 +12,43 @@ enum State {
     Id(u8),
 }
 
+/// A whole sector (frame) read from or written to the card, for the host
+/// to follow which saves a game reads and writes (`MemoryCard::track`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardAccess {
+    pub sector: u16,
+    pub write: bool,
+}
+
+/// A file on a card, from its directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardFile {
+    /// Its name (`BASLUS-01032...`).
+    pub name: String,
+    /// Its blocks (1..15) in order; block `n` is sectors `n * 64..n * 64 + 64`.
+    pub blocks: Vec<u8>,
+}
+
+impl CardFile {
+    /// Whether `sector` is one of the file's.
+    pub fn holds(&self, sector: u16) -> bool {
+        self.blocks.contains(&((sector / 64) as u8))
+    }
+
+    /// The file's contents (every sector of its blocks).
+    pub fn contents(&self, data: &[u8]) -> Vec<u8> {
+        self.blocks.iter().flat_map(|&b| data[b as usize * 8192..(b as usize + 1) * 8192].iter().copied()).collect()
+    }
+}
+
 #[derive(Clone)]
 pub struct MemoryCard {
     pub data: Box<[u8]>,
     pub dirty: bool,
+    /// Record each sector transferred in `accesses` (host side, not part of
+    /// a save state).
+    pub track: bool,
+    pub accesses: Vec<CardAccess>,
     flag: u8,
     state: State,
     sector: u16,
@@ -61,6 +94,8 @@ impl MemoryCard {
         Self {
             data,
             dirty: false,
+            track: false,
+            accesses: Vec::new(),
             flag: 0x08,
             state: State::Idle,
             sector: 0,
@@ -139,7 +174,10 @@ impl MemoryCard {
                         }
                         (b, true)
                     }
-                    9 => (self.checksum, true),
+                    9 => {
+                        self.note(false);
+                        (self.checksum, true)
+                    }
                     10 => {
                         self.state = State::Idle;
                         return (0x47, false);
@@ -189,6 +227,7 @@ impl MemoryCard {
                             self.data[off..off + 128].copy_from_slice(&self.write_buf);
                             self.dirty = true;
                             self.flag &= !0x08;
+                            self.note(true);
                         }
                         if self.sector > 0x3FF {
                             self.last = 0xFF;
@@ -222,6 +261,43 @@ impl MemoryCard {
                 (ID[i], true)
             }
         }
+    }
+}
+
+impl MemoryCard {
+    fn note(&mut self, write: bool) {
+        // Nobody taking them: stop at 64k.
+        if self.track && self.accesses.len() < 1 << 16 {
+            self.accesses.push(CardAccess { sector: self.sector, write });
+        }
+    }
+
+    /// The files in the card's directory.
+    pub fn files(&self) -> Vec<CardFile> {
+        let dir = |b: usize| &self.data[b * 128..b * 128 + 128];
+        let mut out = Vec::new();
+        for first in 1..16usize {
+            if dir(first)[0] != 0x51 {
+                continue;
+            }
+            let name: String = dir(first)[10..31].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+            let mut blocks = vec![first as u8];
+            let mut b = first;
+            loop {
+                let next = u16::from_le_bytes([dir(b)[8], dir(b)[9]]);
+                // Next block numbers count from 0 for block 1.
+                if next == 0xFFFF || next as usize >= 15 || blocks.len() >= 15 {
+                    break;
+                }
+                b = next as usize + 1;
+                if blocks.contains(&(b as u8)) {
+                    break;
+                }
+                blocks.push(b as u8);
+            }
+            out.push(CardFile { name, blocks });
+        }
+        out
     }
 }
 

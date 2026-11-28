@@ -28,6 +28,20 @@ const CODE: u32 = 0x8001_0000;
 const DATA: u32 = 0x8010_0000; // data area base kept in $s7 (r23)
 const DONE: u32 = 0x8001_F000; // final infinite loop
 
+/// Where a test program, its data and its final loop go, and the console's RAM.
+#[derive(Clone, Copy)]
+struct Layout {
+    code: u32,
+    data: u32,
+    done: u32,
+    ram: usize,
+}
+
+/// A retail console, everything in the first 2 MiB.
+const RETAIL: Layout = Layout { code: CODE, data: DATA, done: DONE, ram: dwrc_psx::bus::RAM_SIZE };
+/// A development console's 8 MiB, everything past the retail 2 MiB.
+const DEV: Layout = Layout { code: 0x8061_0000, data: 0x8070_0000, done: 0x8061_F000, ram: dwrc_psx::bus::DEV_RAM_SIZE };
+
 fn r(rs: u32, rt: u32, rd: u32, sh: u32, f: u32) -> u32 {
     (rs << 21) | (rt << 16) | (rd << 11) | (sh << 6) | f
 }
@@ -38,7 +52,7 @@ fn i(op: u32, rs: u32, rt: u32, imm: u32) -> u32 {
 /// Registers the program may freely use (not r0, s7 = data base, k0/k1).
 const REGS: [u32; 20] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 24, 25];
 
-fn gen_program(rng: &mut Rng, len: usize) -> Vec<u32> {
+fn gen_program(rng: &mut Rng, len: usize, at: Layout) -> Vec<u32> {
     let mut p = Vec::new();
     let reg = |rng: &mut Rng| REGS[rng.below(REGS.len() as u32) as usize];
     // Seed registers.
@@ -46,7 +60,7 @@ fn gen_program(rng: &mut Rng, len: usize) -> Vec<u32> {
         p.push(i(0x0F, 0, rr, rng.next()));
         p.push(i(0x0D, rr, rr, rng.next()));
     }
-    p.push(i(0x0F, 0, 23, DATA >> 16));
+    p.push(i(0x0F, 0, 23, at.data >> 16));
     while p.len() < len {
         let (a, b, c) = (reg(rng), reg(rng), reg(rng));
         match rng.below(16) {
@@ -120,7 +134,7 @@ fn gen_program(rng: &mut Rng, len: usize) -> Vec<u32> {
             }
             12 => {
                 // jal to the next-next instruction (link + delay slot)
-                let here = CODE + 4 * p.len() as u32;
+                let here = at.code + 4 * p.len() as u32;
                 let target = here + 12;
                 p.push((0x03 << 26) | ((target >> 2) & 0x03FF_FFFF));
                 p.push(r(a, b, c, 0, 0x21));
@@ -150,7 +164,7 @@ fn gen_program(rng: &mut Rng, len: usize) -> Vec<u32> {
         }
     }
     // jump to the done loop
-    p.push((0x02 << 26) | ((DONE >> 2) & 0x03FF_FFFF));
+    p.push((0x02 << 26) | ((at.done >> 2) & 0x03FF_FFFF));
     p.push(0);
     p
 }
@@ -158,8 +172,8 @@ fn gen_program(rng: &mut Rng, len: usize) -> Vec<u32> {
 /// Runs `program` on the interpreter (`None`) or the recompiler.
 fn run(program: &[u32], recompiler: Option<Translation>) -> Psx {
     match recompiler {
-        Some(t) => run_with(program, 1, || dwrc_recomp::new_engine_with(Mode::Native, t)),
-        None => run_with(program, 1, || Box::new(dwrc_psx::Interpreter)),
+        Some(t) => run_with(program, 1, RETAIL, || dwrc_recomp::new_engine_with(Mode::Native, t)),
+        None => run_with(program, 1, RETAIL, || Box::new(dwrc_psx::Interpreter)),
     }
 }
 
@@ -169,37 +183,38 @@ fn run(program: &[u32], recompiler: Option<Translation>) -> Psx {
 /// later in the run, however busy the machine is. The pause is the same
 /// for every engine, so runs to compare are sliced alike (the run ends at
 /// the first slice boundary in the final loop).
-fn run_with(program: &[u32], times: u32, engine: impl FnOnce() -> Box<dyn dwrc_psx::ExecEngine>) -> Psx {
+fn run_with(program: &[u32], times: u32, at: Layout, engine: impl FnOnce() -> Box<dyn dwrc_psx::ExecEngine>) -> Psx {
     let bios = vec![0u8; 512 * 1024];
     let mut psx = Psx::new(&bios, VideoStandard::Ntsc);
     psx.set_engine(engine());
+    psx.set_ram_size(at.ram);
     for (k, w) in program.iter().enumerate() {
-        psx.bus.poke32(CODE + 4 * k as u32, *w);
+        psx.bus.poke32(at.code + 4 * k as u32, *w);
     }
     if times > 1 {
-        // $s4 counts the runs: set before CODE, then the program's final
-        // jump becomes `addiu $s4, -1 ; bne $s4, $0, CODE ; nop ; j done ; nop`.
-        psx.bus.poke32(CODE - 4, i(0x09, 0, 20, times));
-        let tail = CODE + 4 * (program.len() as u32 - 2);
+        // $s4 counts the runs: set before at.code, then the program's final
+        // jump becomes `addiu $s4, -1 ; bne $s4, $0, at.code ; nop ; j done ; nop`.
+        psx.bus.poke32(at.code - 4, i(0x09, 0, 20, times));
+        let tail = at.code + 4 * (program.len() as u32 - 2);
         psx.bus.poke32(tail, i(0x09, 20, 20, 0xFFFF));
-        psx.bus.poke32(tail + 4, i(0x05, 20, 0, (CODE.wrapping_sub(tail + 8) >> 2) & 0xFFFF));
+        psx.bus.poke32(tail + 4, i(0x05, 20, 0, (at.code.wrapping_sub(tail + 8) >> 2) & 0xFFFF));
         psx.bus.poke32(tail + 8, 0);
-        psx.bus.poke32(tail + 12, (0x02 << 26) | ((DONE >> 2) & 0x03FF_FFFF));
+        psx.bus.poke32(tail + 12, (0x02 << 26) | ((at.done >> 2) & 0x03FF_FFFF));
         psx.bus.poke32(tail + 16, 0);
     }
     // done: b done ; nop
-    psx.bus.poke32(DONE, 0x1000_FFFF);
-    psx.bus.poke32(DONE + 4, 0);
+    psx.bus.poke32(at.done, 0x1000_FFFF);
+    psx.bus.poke32(at.done + 4, 0);
     // pseudo-random data area
     let mut rng = Rng(0x1234_5678_9ABC_DEF0);
     for k in 0..1024u32 {
-        psx.bus.poke32(DATA + 4 * k, rng.next() ^ (rng.next() << 16));
+        psx.bus.poke32(at.data + 4 * k, rng.next() ^ (rng.next() << 16));
     }
     psx.cpu.cop0.sr = 0; // interrupts off, no BEV
     psx.bus.cache_ctrl = 0x804;
-    psx.cpu.set_pc(if times > 1 { CODE - 4 } else { CODE });
+    psx.cpu.set_pc(if times > 1 { at.code - 4 } else { at.code });
     let mut guard = 0;
-    while psx.cpu.pc & !0xF != DONE & !0xF {
+    while psx.cpu.pc & !0xF != at.done & !0xF {
         psx.run_cycles(2000);
         if times > 1 && guard == 10 {
             for _ in 0..60 {
@@ -230,8 +245,94 @@ fn random_programs_match_interpreter() {
 }
 
 fn program(seed: u64) -> Vec<u32> {
+    program_at(seed, RETAIL)
+}
+
+fn program_at(seed: u64, at: Layout) -> Vec<u32> {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    gen_program(&mut rng, 300 + (seed as usize % 7) * 50)
+    gen_program(&mut rng, 300 + (seed as usize % 7) * 50, at)
+}
+
+/// Programs and data in a development console's RAM past 2 MiB: the
+/// interpreter, native code and interpreted blocks agree, to the cycle.
+#[test]
+fn dev_ram_programs_match_interpreter() {
+    for seed in 1..=16u64 {
+        let prog = program_at(seed, DEV);
+        let a = run_with(&prog, 1, DEV, || Box::new(dwrc_psx::Interpreter));
+        let mut b = run_with(&prog, 1, DEV, || dwrc_recomp::new_engine_with(Mode::Native, Translation::Inline));
+        let mut c = run_with(&prog, 1, DEV, || dwrc_recomp::new_engine_with(Mode::Native, Translation::Off));
+        assert_eq!(a.cpu.regs, b.cpu.regs, "seed {seed}: registers differ");
+        assert!(a.bus.ram[..] == b.bus.ram[..], "seed {seed}: RAM differs");
+        // Nothing landed in the first 2 MiB (no mirroring).
+        assert!(a.bus.ram[..0x20_0000].iter().all(|&x| x == 0), "seed {seed}: the first 2 MiB were written");
+        same_console(&mut b, &mut c, &format!("seed {seed}, 8 MiB, interpreted blocks"));
+        if seed <= 4 {
+            let mut d = run_with(&prog, 100, DEV, || dwrc_recomp::new_engine_with(Mode::Native, Translation::Inline));
+            let mut e = run_with(&prog, 100, DEV, || dwrc_recomp::new_engine_with(Mode::Native, Translation::Background));
+            same_console(&mut d, &mut e, &format!("seed {seed}, 8 MiB, background translation"));
+        }
+    }
+}
+
+/// Retail RAM repeats every 2 MiB; a development console's doesn't. Both
+/// engines agree, for code rewritten through a mirror too (on retail the
+/// translation of the original must go).
+#[test]
+fn ram_mirrors_follow_the_ram_size() {
+    let sub = 0x8002_0000u32;
+    let mirror = sub + 0x20_0000;
+    let jal = |t: u32| (0x03 << 26) | ((t >> 2) & 0x03FF_FFFF);
+    let code = [
+        jal(sub), // the subroutine runs (and is translated)
+        0,
+        r(0, 2, 16, 0, 0x21),         // addu s0, $0, v0
+        i(0x0F, 0, 8, mirror >> 16),  // lui t0, mirror
+        i(0x0F, 0, 9, 0x2402),        // lui t1, 0x2402
+        i(0x0D, 9, 9, 7),             // ori t1, t1, 7    (t1 = addiu v0, $0, 7)
+        i(0x2B, 8, 9, mirror & 0xFFFF), // sw t1, mirror
+        0,
+        jal(sub),
+        0,
+        r(0, 2, 17, 0, 0x21),         // addu s1, $0, v0
+        (0x02 << 26) | ((DONE >> 2) & 0x03FF_FFFF),
+        0,
+    ];
+    for at in [RETAIL, DEV] {
+        let engines: [fn() -> Box<dyn dwrc_psx::ExecEngine>; 3] = [
+            || Box::new(dwrc_psx::Interpreter),
+            || dwrc_recomp::new_engine_with(Mode::Native, Translation::Inline),
+            || dwrc_recomp::new_engine_with(Mode::Validate, Translation::Inline),
+        ];
+        for (k, mk) in engines.iter().enumerate() {
+            let mut psx = Psx::new(&vec![0u8; 512 * 1024], VideoStandard::Ntsc);
+            psx.set_engine(mk());
+            psx.set_ram_size(at.ram);
+            psx.bus.poke32(sub, i(0x09, 0, 2, 1)); // addiu v0, $0, 1
+            psx.bus.poke32(sub + 4, r(31, 0, 0, 0, 0x08)); // jr ra
+            psx.bus.poke32(sub + 8, 0);
+            for (n, w) in code.iter().enumerate() {
+                psx.bus.poke32(CODE + 4 * n as u32, *w);
+            }
+            psx.bus.poke32(DONE, 0x1000_FFFF);
+            psx.bus.poke32(DONE + 4, 0);
+            psx.cpu.cop0.sr = 0;
+            psx.bus.cache_ctrl = 0x800; // no instruction cache: a rewritten word is fetched again
+            psx.cpu.set_pc(CODE);
+            let mut guard = 0;
+            while psx.cpu.pc & !0xF != DONE & !0xF {
+                psx.run_cycles(2000);
+                guard += 1;
+                assert!(guard < 10_000, "did not finish (pc {:08x})", psx.cpu.pc);
+            }
+            let got = (psx.cpu.regs[16], psx.cpu.regs[17], psx.bus.peek32(sub), psx.bus.peek32(mirror));
+            let want = if at.ram == dwrc_psx::bus::RAM_SIZE { (1, 7, 0x2402_0007, 0x2402_0007) } else { (1, 1, 0x2402_0001, 0x2402_0007) };
+            assert_eq!(got, want, "{} MiB, engine {k}", at.ram >> 20);
+            if k == 2 {
+                assert!(psx.engine_report().contains(" 0 mismatches"), "{}", psx.engine_report());
+            }
+        }
+    }
 }
 
 /// Everything two recompiler runs must agree on, cycles included.
@@ -270,8 +371,8 @@ fn interpreted_blocks_match_translations() {
 fn background_translation_matches_inline() {
     for seed in 1..=8u64 {
         let prog = program(seed);
-        let mut inline = run_with(&prog, 100, || dwrc_recomp::new_engine_with(Mode::Native, Translation::Inline));
-        let mut background = run_with(&prog, 100, || dwrc_recomp::new_engine_with(Mode::Native, Translation::Background));
+        let mut inline = run_with(&prog, 100, RETAIL, || dwrc_recomp::new_engine_with(Mode::Native, Translation::Inline));
+        let mut background = run_with(&prog, 100, RETAIL, || dwrc_recomp::new_engine_with(Mode::Native, Translation::Background));
         let (native, interpreted) = (reported(&background, "run"), reported(&background, "on the interpreter"));
         assert!(native > 0 && interpreted > 0, "seed {seed}: not a mix ({native} block runs, {interpreted} on the interpreter)");
         same_console(&mut inline, &mut background, &format!("seed {seed}, background translation"));
@@ -285,8 +386,8 @@ fn background_translation_matches_inline() {
 fn starting_over_keeps_the_console_exact() {
     for seed in 1..=8u64 {
         let prog = program(seed);
-        let mut inline = run_with(&prog, 100, || dwrc_recomp::new_engine_with(Mode::Native, Translation::Inline));
-        let mut small = run_with(&prog, 100, || {
+        let mut inline = run_with(&prog, 100, RETAIL, || dwrc_recomp::new_engine_with(Mode::Native, Translation::Inline));
+        let mut small = run_with(&prog, 100, RETAIL, || {
             let mut e = dwrc_recomp::RecompEngine::new(false, Translation::Background);
             e.code_limit = 4 << 10;
             Box::new(e)

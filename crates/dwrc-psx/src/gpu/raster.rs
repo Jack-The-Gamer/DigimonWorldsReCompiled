@@ -89,7 +89,7 @@ fn xfp_int(x: i64) -> i32 {
 
 /// Per-primitive drawing parameters.
 #[derive(Clone, Copy)]
-struct Prim {
+pub(super) struct Prim {
     shaded: bool,
     textured: bool,
     semi: bool,
@@ -98,12 +98,12 @@ struct Prim {
     /// Semi-transparency mode 0..3.
     blend: u32,
     /// Texture page base in VRAM.
-    tp_x: u32,
-    tp_y: u32,
+    pub(super) tp_x: u32,
+    pub(super) tp_y: u32,
     /// 0 = 4bpp, 1 = 8bpp, 2/3 = 15bpp
-    depth: u32,
-    clut_x: u32,
-    clut_y: u32,
+    pub(super) depth: u32,
+    pub(super) clut_x: u32,
+    pub(super) clut_y: u32,
 }
 
 impl Gpu {
@@ -193,6 +193,14 @@ impl Gpu {
             }
         }
         let prim = self.prim_from_texpage(self.texpage, clut, shaded, textured, semi, raw);
+        if self.shadowing && prim.textured {
+            let us = verts[..n].iter().map(|v| v.u as u32);
+            let vs = verts[..n].iter().map(|v| v.v as u32);
+            let (u, v) = ((us.clone().min().unwrap(), us.max().unwrap()), (vs.clone().min().unwrap(), vs.max().unwrap()));
+            if let Some(r) = self.replace.as_mut() {
+                r.note_use(&self.vram, u, v, &prim);
+            }
+        }
         let flat = if shaded { None } else { Some((verts[0].r, verts[0].g, verts[0].b)) };
         let _ = flat;
         self.draw_triangle([verts[0], verts[1], verts[2]], &prim);
@@ -501,6 +509,16 @@ impl Gpu {
         let off_y = ((tw >> 15) & 0x1F) * 8;
         let u = ((u & !mask_x) | (off_x & mask_x)) & 0xFF;
         let v = ((v & !mask_y) | (off_y & mask_y)) & 0xFF;
+        // Texture replacement: in the shown VRAM's pass, and in the side
+        // strips' (widescreen), from the shown VRAM.
+        if let Some(r) = &self.replace {
+            if self.shadowing {
+                return r.texel(&self.vram, u, v, prim);
+            }
+            if self.side.is_some() && r.active() {
+                return r.texel(&r.shadow, u, v, prim);
+            }
+        }
         let ty = ((prim.tp_y + v) & 0x1FF) as usize;
         match prim.depth {
             0 => {
@@ -548,6 +566,12 @@ impl Gpu {
         };
         let mut prim = self.prim_from_texpage(self.texpage, clut, false, textured, semi, raw);
         prim.dither = false; // rectangles are never dithered
+        if self.shadowing && prim.textured && w > 0 && h > 0 {
+            let span = |a: u32, n: i32| (a.min(a.wrapping_add(n as u32 - 1) & 0xFF), a.max(a.wrapping_add(n as u32 - 1) & 0xFF));
+            if let Some(r) = self.replace.as_mut() {
+                r.note_use(&self.vram, span(u0, w), span(v0, h), &prim);
+            }
+        }
         let r = (color & 0xFF) as i32;
         let g = ((color >> 8) & 0xFF) as i32;
         let b = ((color >> 16) & 0xFF) as i32;

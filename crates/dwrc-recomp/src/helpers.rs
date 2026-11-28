@@ -24,6 +24,8 @@ pub struct JitCtx {
     pub scratch: *mut u8,
     pub cycles: *mut u64,
     pub code_pages: *const u64,
+    /// `Bus::ram_mask` (2 or 8 MiB of RAM).
+    pub ram_mask: u32,
     pub sr: *const u32,
     pub load_reg: *mut usize,
     pub load_val: *mut u32,
@@ -41,6 +43,7 @@ impl JitCtx {
             scratch: bus.scratch.as_mut_ptr(),
             cycles: &mut bus.cycles,
             code_pages: bus.code_pages.as_ptr(),
+            ram_mask: bus.ram_mask,
             sr: &cpu.cop0.sr,
             load_reg: &mut cpu.load_reg,
             load_val: &mut cpu.load_val,

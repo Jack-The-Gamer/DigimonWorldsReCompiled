@@ -253,6 +253,18 @@ pub struct Spu {
     /// Sped-up voices' mix (L, R) and reverb input (L, R), plus CD audio
     /// (L, R), summed over the samples between two kept ones.
     ff_acc: [i32; 6],
+    /// Voices left out of what the player hears (host only: mods playing
+    /// music of their own instead). The voices play on as on the console
+    /// (their state, the capture buffers, the reverb work area); only the
+    /// output leaves them out, with a reverb of its own (`heard_reverb`).
+    pub host_mute: u32,
+    /// CD audio (XA) left out of what the player hears, likewise.
+    pub host_mute_cd: bool,
+    /// `ff_acc`'s share of the voices in `host_mute` (mix L, R, reverb L, R).
+    mute_acc: [i32; 4],
+    /// The reverb of what the player hears while voices or CD audio are left
+    /// out: the console's reverb, run again on a copy of the sound RAM.
+    heard_reverb: Option<Box<(Box<[u8]>, Reverb)>>,
 }
 
 impl Default for Spu {
@@ -299,6 +311,10 @@ impl Spu {
             realtime_voices: 0,
             ff_phase: 0,
             ff_acc: [0; 6],
+            host_mute: 0,
+            host_mute_cd: false,
+            mute_acc: [0; 4],
+            heard_reverb: None,
         }
     }
 
@@ -309,6 +325,7 @@ impl Spu {
             self.speed = speed;
             self.ff_phase = 0;
             self.ff_acc = [0; 6];
+            self.mute_acc = [0; 4];
         }
     }
 
@@ -605,6 +622,10 @@ impl Spu {
         let mut fast = [0i32; 4];
         let mut prev_out = 0i32;
         let mut cap = [0i32; 2];
+        // The share of the voices the player doesn't hear (`host_mute`):
+        // mix L, R, reverb input L, R; and the same of the sped-up ones.
+        let (mut msum, mut mfast) = ([0i32; 4], [0i32; 4]);
+        let muting = self.host_mute != 0 || self.host_mute_cd;
         self.tick_noise();
         for vi in 0..24 {
             let realtime = ff && self.realtime_voices & (1 << vi) != 0;
@@ -663,6 +684,15 @@ impl Spu {
                 if reverb {
                     rev[0] += l;
                     rev[1] += r;
+                }
+            }
+            if muting && self.host_mute & (1 << vi) != 0 {
+                let m = if ff && !realtime { &mut mfast } else { &mut msum };
+                m[0] += l;
+                m[1] += r;
+                if reverb {
+                    m[2] += l;
+                    m[3] += r;
                 }
             }
             if vi == 1 {
@@ -726,6 +756,9 @@ impl Spu {
             for (a, x) in self.ff_acc.iter_mut().zip([fast[0], fast[1], fast[2], fast[3], cdo_l, cdo_r]) {
                 *a += x;
             }
+            for (a, x) in self.mute_acc.iter_mut().zip(mfast) {
+                *a += x;
+            }
             self.main_l.tick();
             self.main_r.tick();
             if !kept {
@@ -739,15 +772,35 @@ impl Spu {
             rev[1] += acc[3] / n;
             cdo_l = acc[4] / n;
             cdo_r = acc[5] / n;
+            for (m, a) in msum.iter_mut().zip(std::mem::take(&mut self.mute_acc)) {
+                *m += a / n;
+            }
         }
-        if self.ctrl & 1 != 0 && self.ctrl & 4 != 0 {
+        let cd_reverb = self.ctrl & 1 != 0 && self.ctrl & 4 != 0;
+        if cd_reverb {
             rev[0] += cdo_l;
             rev[1] += cdo_r;
         }
 
+        // What the player hears, with voices or CD audio left out: its own
+        // reverb first (on the reverb's position before the console's moves).
+        let heard = if muting {
+            let quiet_cd = if self.host_mute_cd { (cdo_l, cdo_r) } else { (0, 0) };
+            let (hl, hr) = (rev[0] - msum[2] - if cd_reverb { quiet_cd.0 } else { 0 }, rev[1] - msum[3] - if cd_reverb { quiet_cd.1 } else { 0 });
+            let (rl, rr) = self.heard_reverb(hl.clamp(-0x8000, 0x7FFF), hr.clamp(-0x8000, 0x7FFF));
+            Some((sum[0] - msum[0], sum[1] - msum[1], cdo_l - quiet_cd.0, cdo_r - quiet_cd.1, rl, rr))
+        } else {
+            self.heard_reverb = None;
+            None
+        };
+
         let (rl, rr) = self.process_reverb(rev[0].clamp(-0x8000, 0x7FFF), rev[1].clamp(-0x8000, 0x7FFF), irq);
 
         let unmuted = self.ctrl & 0x4000 != 0;
+        let (sum, cdo_l, cdo_r, rl, rr) = match heard {
+            Some((sl, sr, cl, cr, hl, hr)) => ([sl, sr], cl, cr, hl, hr),
+            None => ([sum[0], sum[1]], cdo_l, cdo_r, rl, rr),
+        };
         let mut l = if unmuted { sum[0] } else { 0 };
         let mut r = if unmuted { sum[1] } else { 0 };
         l += cdo_l + rl;
@@ -806,6 +859,25 @@ impl Spu {
         }
         let a = self.rv_addr((reg_addr as u32) << 3);
         self.write_ram16(a, v.clamp(-0x8000, 0x7FFF) as i16, irq);
+    }
+
+    /// The console's reverb run on the heard mix (see `host_mute`): on a
+    /// copy of the sound RAM and of the reverb's filters, with the
+    /// console's registers and position, raising no interrupt.
+    fn heard_reverb(&mut self, in_l: i32, in_r: i32) -> (i32, i32) {
+        let mut shadow = self.heard_reverb.take().unwrap_or_else(|| Box::new((self.ram.clone(), self.reverb.clone())));
+        shadow.1.regs = self.reverb.regs;
+        shadow.1.base = self.reverb.base;
+        shadow.1.cur = self.reverb.cur;
+        std::mem::swap(&mut self.ram, &mut shadow.0);
+        std::mem::swap(&mut self.reverb, &mut shadow.1);
+        let stat_irq = self.stat_irq;
+        let out = self.process_reverb(in_l, in_r, &mut Irq::default());
+        self.stat_irq = stat_irq;
+        std::mem::swap(&mut self.ram, &mut shadow.0);
+        std::mem::swap(&mut self.reverb, &mut shadow.1);
+        self.heard_reverb = Some(shadow);
+        out
     }
 
     fn process_reverb(&mut self, in_l: i32, in_r: i32, irq: &mut Irq) -> (i32, i32) {
@@ -976,6 +1048,50 @@ mod tests {
             flips[c] = ch.windows(2).filter(|w| (w[0] >= 0) != (w[1] >= 0)).count();
         }
         (out.len() / 2, flips)
+    }
+
+    /// Leaving voices out of what is heard changes nothing on the console:
+    /// the same state as without, to the byte, while the heard output loses
+    /// them (here voice 1, the right channel, with reverb on both).
+    #[test]
+    fn muted_voices_leave_the_console_alone() {
+        for speed in [1, 2] {
+            let mut irq = Irq::default();
+            let mut a = square_spu();
+            let mut b = square_spu();
+            for s in [&mut a, &mut b] {
+                s.write(0x1A2, 0x2000, &mut irq); // reverb work area from 0x10000
+                s.write(0x198, 0b11, &mut irq); // reverb on voices 0 and 1
+                s.write(0x184, 0x3000, &mut irq);
+                s.write(0x186, 0x3000, &mut irq);
+                for k in 0..32u32 {
+                    s.write(0x1C0 + 2 * k, 0x0400 + 0x100 * (k as u16 & 7), &mut irq);
+                }
+                s.write(0x1AA, 0xC080, &mut irq); // on, unmuted, reverb writes on
+                s.set_speed(speed);
+            }
+            b.host_mute = 0b10;
+            run(&mut a, 3000);
+            let mut out_a = Vec::new();
+            let mut out_b = Vec::new();
+            let (mut irq, mut cd) = (Irq::default(), Cdrom::new());
+            a.sync(a.last_sync + 2000 * CYCLES_PER_SAMPLE, &mut irq, &mut cd);
+            run(&mut b, 3000);
+            b.sync(b.last_sync + 2000 * CYCLES_PER_SAMPLE, &mut irq, &mut cd);
+            a.take_output(&mut out_a);
+            b.take_output(&mut out_b);
+            let state = |s: &mut Spu| {
+                let mut v = Vec::new();
+                crate::state::Field::sync(s, &mut crate::state::Sync::save(&mut v));
+                v
+            };
+            assert!(state(&mut a) == state(&mut b), "speed {speed}: the console's sound chip differs");
+            // Left: voice 0 as before (the reverb mixes a little of the right
+            // into it); right: voice 1 gone, only voice 0's reverb is left.
+            let ch = |o: &[i16], c: usize| o.iter().skip(c).step_by(2).map(|&x| (x as i32).abs()).sum::<i32>();
+            assert!((ch(&out_a, 0) - ch(&out_b, 0)).abs() * 4 < ch(&out_a, 0), "speed {speed}: left {} vs {}", ch(&out_b, 0), ch(&out_a, 0));
+            assert!(ch(&out_b, 1) * 4 < ch(&out_a, 1), "speed {speed}: right {} vs {}", ch(&out_b, 1), ch(&out_a, 1));
+        }
     }
 
     #[test]

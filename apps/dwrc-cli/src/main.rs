@@ -35,7 +35,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "commands:\n  inspect <cue>\n  extract <cue> <path> <out>\n  run <bin|cue> [--bios <bin>] [--frames N] [--shots dir] [--every K] [--fast] [--input frame:button:len,...] [--mod <folder>]... [--other-disc <bin|cue>]... [--card1 F.mcd] [--pal60] [--widescreen 16:9|16:10|21:9 [--widescreen-ui]] [--states DIR] [--trace-bios] [--dump-ram F] [--serve]\n  disasm <exe> <addr> <count>\n  mod validate <folder>              check a mod folder\n  mod pack <folder> [--out <dir>]    build <id>-<version>.zip for a GitHub release\n  mod install <zip> [--data <dir>] [--replace]\n  mod list [--data <dir>]\n  mod index <owner/repo | URL>       read a mod index feed\n  mod releases <owner/repo> <id>     list a mod's installable GitHub releases"
+            "commands:\n  inspect <cue>\n  extract <cue> <path> <out>\n  run <bin|cue> [--bios <bin>] [--frames N] [--shots dir] [--every K] [--fast] [--input frame:button:len,...] [--mod <folder>]... [--other-disc <bin|cue>]... [--card1 F.mcd] [--ram-mib 2|8] [--dump-textures DIR] [--pal60] [--widescreen 16:9|16:10|21:9 [--widescreen-ui]] [--states DIR] [--trace-bios] [--dump-ram F] [--serve]\n  disasm <exe> <addr> <count>\n  mod validate <folder>              check a mod folder\n  mod pack <folder> [--out <dir>]    build <id>-<version>.zip for a GitHub release\n  mod install <zip> [--data <dir>] [--replace]\n  mod list [--data <dir>]\n  mod index <owner/repo | URL>       read a mod index feed\n  mod releases <owner/repo> <id>     list a mod's installable GitHub releases"
         ),
     }
 }
@@ -156,6 +156,16 @@ fn run(args: &[String]) -> Result<()> {
         bios_path.map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).as_deref().unwrap_or(dwrc_runtime::bios::BUILTIN_NAME),
     );
     let mut psx = Psx::new(&bios, std);
+    // --ram-mib 8: a development console's 8 MiB of RAM (also when a --mod asks for it).
+    let ram = match opt(args, "--ram-mib") {
+        Some("8") => dwrc_psx::bus::DEV_RAM_SIZE,
+        Some("2") | None => dwrc_psx::bus::RAM_SIZE,
+        Some(m) => bail!("--ram-mib takes 2 or 8, not {m}"),
+    };
+    psx.set_ram_size(ram.max(mod_rt.ram_size));
+    if psx.bus.ram.len() != dwrc_psx::bus::RAM_SIZE {
+        println!("RAM: {} MiB (development console)", psx.bus.ram.len() >> 20);
+    }
     // --pal60: a PAL release with a 60 Hz mode of its own (Digimon World
     // 2003) runs in it, as the launcher does by default.
     if flag(args, "--pal60") {
@@ -193,6 +203,7 @@ fn run(args: &[String]) -> Result<()> {
             _ => dwrc_psx::memcard::MemoryCard::new_formatted(),
         };
         psx.bus.sio.cards[*slot] = Some(card);
+        mod_rt.set_card_path(*slot, Some(path));
     }
     psx.insert_disc(Box::new(disc) as Box<dyn SectorSource>, region);
     let entry = exe.pc;
@@ -220,6 +231,12 @@ fn run(args: &[String]) -> Result<()> {
         );
     }
     mod_rt.install(&mut psx);
+    // Mods' textures; --dump-textures DIR: every upload drawn, as a PNG named as its replacement must be.
+    let dump_dir = opt(args, "--dump-textures").map(PathBuf::from);
+    if let Some(d) = &dump_dir {
+        std::fs::create_dir_all(d)?;
+    }
+    psx.bus.gpu.set_texture_replacement(mod_rt.textures.clone(), dump_dir.is_some());
     // --trace-bios: which BIOS kernel functions the game itself calls.
     type Calls = std::collections::BTreeMap<(u32, u32), (u64, u64, u32)>;
     let bios_calls: std::sync::Arc<std::sync::Mutex<Calls>> = Default::default();
@@ -247,7 +264,7 @@ fn run(args: &[String]) -> Result<()> {
         std::fs::create_dir_all(d)?;
     }
     if flag(args, "--serve") {
-        serve(&mut psx, &mut mod_rt, &script, &states, &ident)?;
+        serve(&mut psx, &mut mod_rt, &script, &states, &ident, dump_dir.as_deref())?;
         for (slot, path) in &card_paths {
             if let Some(c) = &psx.bus.sio.cards[*slot] {
                 std::fs::write(path, &c.data)?;
@@ -281,10 +298,12 @@ fn run(args: &[String]) -> Result<()> {
         frame_no.store(f, std::sync::atomic::Ordering::Relaxed);
         psx.run_frame();
         mod_rt.on_frame(&mut psx, f);
+        write_texture_dumps(&mut psx, dump_dir.as_deref())?;
         for n in dwrc_runtime::savestate::handle_requests(&states, &mut psx, &mut mod_rt, &mut false).into_iter().chain(mod_rt.take_notices()) {
             println!("frame {f}: {n}");
         }
         psx.bus.spu.take_output(&mut audio);
+        mod_rt.mix_audio(&mut audio);
         audio_total += audio.len();
         if wav.is_some() {
             all_audio.extend_from_slice(&audio);
@@ -347,9 +366,9 @@ fn run(args: &[String]) -> Result<()> {
     if let Some(dir) = &shots {
         save_vram(&dir.join("vram.png"), &psx)?;
     }
-    // --dump-ram <file>: main RAM (2 MiB, from 0x80000000) at the end of the run.
+    // --dump-ram <file>: main RAM (2 MiB, or 8 with --ram-mib 8; from 0x80000000) at the end of the run.
     if let Some(p) = opt(args, "--dump-ram") {
-        std::fs::write(p, &psx.bus.ram[..0x20_0000])?;
+        std::fs::write(p, &psx.bus.ram[..])?;
         println!("RAM written to {p}");
     }
     if flag(args, "--tty") && !psx.bus.tty.is_empty() {
@@ -390,7 +409,7 @@ fn run(args: &[String]) -> Result<()> {
 /// ```
 /// Every command answers with a line starting `ok` or `err`; messages from
 /// mods and save states follow it after ` | `.
-fn serve(psx: &mut Psx, mods: &mut dwrc_mods::ModRuntime, script: &[(u64, Button, u64)], states: &dwrc_runtime::savestate::StateStore, ident: &dwrc_disc::Identification) -> Result<()> {
+fn serve(psx: &mut Psx, mods: &mut dwrc_mods::ModRuntime, script: &[(u64, Button, u64)], states: &dwrc_runtime::savestate::StateStore, ident: &dwrc_disc::Identification, dump_dir: Option<&Path>) -> Result<()> {
     use std::io::{BufRead, Write};
     let game = ident.game;
     // Mouse support, from the first `click` (or `mouse on`).
@@ -443,6 +462,9 @@ fn serve(psx: &mut Psx, mods: &mut dwrc_mods::ModRuntime, script: &[(u64, Button
             psx.run_frame();
         }
         mods.on_frame(psx, *frame);
+        if let Err(e) = write_texture_dumps(psx, dump_dir) {
+            notes.push(format!("texture dump: {e:#}"));
+        }
         notes.extend(dwrc_runtime::savestate::handle_requests(states, psx, mods, &mut false));
         notes.extend(mods.take_notices());
         if let Some(m) = mouse.borrow_mut().as_mut() {
@@ -450,6 +472,7 @@ fn serve(psx: &mut Psx, mods: &mut dwrc_mods::ModRuntime, script: &[(u64, Button
         }
         audio.clear();
         psx.bus.spu.take_output(&mut audio);
+        mods.mix_audio(&mut audio);
         if let Some(r) = recording.borrow_mut().as_mut() {
             r.extend_from_slice(&audio);
         }
@@ -552,7 +575,7 @@ fn serve(psx: &mut Psx, mods: &mut dwrc_mods::ModRuntime, script: &[(u64, Button
                 Ok(format!("{path} {wd}x{ht}"))
             }
             ["ram", path] => {
-                std::fs::write(path, &psx.bus.ram[..0x20_0000])?;
+                std::fs::write(path, &psx.bus.ram[..])?;
                 Ok(path.to_string())
             }
             ["vram", path] => {
@@ -662,6 +685,22 @@ fn serve(psx: &mut Psx, mods: &mut dwrc_mods::ModRuntime, script: &[(u64, Button
             Err(e) => writeln!(out, "err {e:#}")?,
         }
         out.flush()?;
+    }
+    Ok(())
+}
+
+/// Writes the uploads dumped since the last call (`--dump-textures`).
+fn write_texture_dumps(psx: &mut Psx, dir: Option<&Path>) -> Result<()> {
+    let Some(dir) = dir else { return Ok(()) };
+    for d in psx.bus.gpu.take_texture_dumps() {
+        let path = dir.join(d.file_name());
+        if path.exists() {
+            continue;
+        }
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&path)?), d.width, d.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?.write_image_data(&d.rgba)?;
     }
     Ok(())
 }

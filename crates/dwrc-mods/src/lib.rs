@@ -16,12 +16,15 @@
 //! Mods are installed from `.zip` files ([`package`]), and can name a GitHub
 //! repository whose Releases carry updates. See `docs/modding.md`.
 
+pub mod audio;
 pub mod disc;
 pub mod manifest;
 pub mod others;
 pub mod overlay;
 pub mod package;
 pub mod patches;
+pub mod savedata;
+pub mod textures;
 pub mod script;
 pub mod version;
 
@@ -260,6 +263,17 @@ pub struct ModRuntime {
     pub patches: Vec<patches::MemoryPatch>,
     pub scripts: Vec<script::ScriptHost>,
     pub log: Vec<String>,
+    /// Console RAM the mods need (the most any asks for with `[hardware]`):
+    /// fit it with `Psx::set_ram_size` before the console starts.
+    pub ram_size: usize,
+    /// The memory cards' saves, for the side files that keep the mods'
+    /// data with each one (`savedata`).
+    pub saves: savedata::SaveFiles,
+    /// The mods' data taken as a save began, per card.
+    saving: [Option<savedata::SideFile>; 2],
+    /// Replacement textures from the mods' `textures/` folders (later mods
+    /// win); give them to the GPU with `set_texture_replacement`.
+    pub textures: Option<std::sync::Arc<dwrc_psx::gpu::TexturePack>>,
 }
 
 impl ModRuntime {
@@ -272,9 +286,22 @@ impl ModRuntime {
     /// [`build`](Self::build), with the player's other discs readable by the
     /// mods that name their games in `uses_games`.
     pub fn build_with_others(game: GameId, serial: &str, mods: &[EnabledMod], disc_ctx: &mut disc::DiscContext, others: &mut others::OtherDiscs) -> Self {
-        let mut rt = ModRuntime { patches: Vec::new(), scripts: Vec::new(), log: Vec::new() };
+        let mut rt = ModRuntime { patches: Vec::new(), scripts: Vec::new(), log: Vec::new(), ram_size: dwrc_psx::bus::RAM_SIZE, saves: Default::default(), saving: [None, None], textures: None };
+        let mut pack = dwrc_psx::gpu::TexturePack::default();
         for m in mods.iter() {
             let id = m.info.id().to_string();
+            let (n, problems) = textures::load_dir(&m.info.root.join(&m.info.manifest.info.textures_dir), &mut pack);
+            if n > 0 {
+                rt.log.push(format!("[{id}] replaces {n} texture(s)"));
+            }
+            for p in problems {
+                rt.log.push(format!("[{id}] {p}"));
+            }
+            let ram = m.info.manifest.hardware.ram_bytes();
+            if ram > rt.ram_size {
+                rt.ram_size = ram;
+                rt.log.push(format!("[{id}] fits the console with {} MiB of RAM", ram >> 20));
+            }
             match disc_ctx.apply_mod(&m.info) {
                 Ok(n) if n > 0 => rt.log.push(format!("[{id}] replaced {n} disc file(s)/range(s)")),
                 Ok(_) => {}
@@ -305,6 +332,9 @@ impl ModRuntime {
                 }
             }
         }
+        if !pack.images.is_empty() {
+            rt.textures = Some(std::sync::Arc::new(pack));
+        }
         match disc_ctx.finish() {
             Ok(n) if n > 0 => rt.log.push(format!("patched {n} file-table entr(y/ies) in the game executable")),
             Ok(_) => {}
@@ -320,10 +350,18 @@ impl ModRuntime {
         }
     }
 
+    /// Keeps card `card`'s side files beside it (`<path>.mods`).
+    pub fn set_card_path(&mut self, card: usize, path: Option<&std::path::Path>) {
+        self.saves.set_card_path(card, path);
+    }
+
     /// Called once per video frame.
     pub fn on_frame(&mut self, psx: &mut dwrc_psx::Psx, frame: u64) {
         for p in &mut self.patches {
             p.apply(&mut psx.bus);
+        }
+        if !self.scripts.is_empty() {
+            self.follow_saves(psx, frame);
         }
         for s in &mut self.scripts {
             if let Err(e) = s.on_frame(&mut psx.cpu, &mut psx.bus, frame) {
@@ -342,11 +380,23 @@ impl ModRuntime {
         self.scripts.iter().map(|s| s.speed()).fold((1, 0), |(sp, m), (s, v)| (sp.max(s), m | v))
     }
 
-    /// Hands the scripts' speed requests to the console's sound chip.
+    /// Hands the scripts' speed requests to the console's sound chip, and
+    /// the game sound they leave out of what is heard (`dwrc.audio`).
     pub fn apply_speed(&self, psx: &mut dwrc_psx::Psx) {
         let (speed, voices) = self.speed();
         psx.bus.spu.set_speed(speed);
         psx.bus.spu.realtime_voices = voices;
+        let (mute, cd) = self.scripts.iter().map(|s| s.audio_mutes()).fold((0, false), |(m, c), (sm, sc)| (m | sm, c || sc));
+        psx.bus.spu.host_mute = mute;
+        psx.bus.spu.host_mute_cd = cd;
+    }
+
+    /// Adds the scripts' sounds (`dwrc.audio.play`) to what the player
+    /// hears: `out` is the console's output, interleaved stereo at 44.1 kHz.
+    pub fn mix_audio(&mut self, out: &mut [i16]) {
+        for s in &mut self.scripts {
+            s.mix_audio(out);
+        }
     }
 
     /// Hands a key press on the keyboard to the scripts.
@@ -399,6 +449,46 @@ impl ModRuntime {
             }
         }
         b
+    }
+
+    /// Keeps the scripts' per-save data with the saves the game writes, and
+    /// hands it back when it loads one.
+    fn follow_saves(&mut self, psx: &mut dwrc_psx::Psx, frame: u64) {
+        for ev in self.saves.poll(&mut psx.bus.sio.cards) {
+            match ev {
+                savedata::SaveEvent::Saving { card } => {
+                    let mods = self.scripts.iter().filter_map(|s| Some((s.mod_id().to_string(), s.per_save_data(&psx.bus)?))).collect();
+                    self.saving[card] = Some(savedata::SideFile { mods, ..Default::default() });
+                }
+                savedata::SaveEvent::Saved { card, file, sectors } => {
+                    let Some(mut side) = self.saving[card].clone() else { continue };
+                    if !side.mods.is_empty() {
+                        side.file = file.clone();
+                        side.sectors = sectors;
+                        side.written = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                        match self.saves.store(card, &mut side) {
+                            Ok(p) => log::info!("card {}: {file} saved; the mods' data is in {}", card + 1, p.display()),
+                            Err(e) => self.log.push(format!("card {}: the mods' data for {file} was not kept: {e:#}", card + 1)),
+                        }
+                    }
+                    for s in &mut self.scripts {
+                        let has = side.mods.contains_key(s.mod_id());
+                        if let Err(e) = s.on_save(&mut psx.cpu, &mut psx.bus, frame, "saved", card, &file, None, has) {
+                            self.log.push(format!("[{}] on_save: {e}", s.mod_id()));
+                        }
+                    }
+                }
+                savedata::SaveEvent::Loaded { card, file, data } => {
+                    log::info!("card {}: {file} loaded{}", card + 1, if data.is_some() { " with the mods' data" } else { "" });
+                    for s in &mut self.scripts {
+                        let d = data.as_ref().and_then(|d| d.mods.get(s.mod_id()));
+                        if let Err(e) = s.on_save(&mut psx.cpu, &mut psx.bus, frame, "loaded", card, &file, d, d.is_some()) {
+                            self.log.push(format!("[{}] on_save: {e}", s.mod_id()));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn save_all(&mut self) {

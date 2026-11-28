@@ -15,6 +15,30 @@ pub struct ModManifest {
     pub patches: Vec<PatchDef>,
     #[serde(default, rename = "lba")]
     pub lba: Vec<LbaDef>,
+    /// Console hardware the mod needs beyond a retail PlayStation.
+    #[serde(default)]
+    pub hardware: HardwareDef,
+}
+
+/// `[hardware]`: what the console is fitted with while the mod is on. A
+/// game that ignores the extra hardware runs exactly as on a retail console.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HardwareDef {
+    /// Console RAM in MiB: 2 (retail, the default) or 8 (a development
+    /// console's: 0x80200000..0x807FFFFF become memory of their own instead
+    /// of mirrors of the first 2 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_mib: Option<u32>,
+}
+
+impl HardwareDef {
+    /// The RAM the mod asks for, in bytes.
+    pub fn ram_bytes(&self) -> usize {
+        match self.ram_mib {
+            Some(8) => dwrc_psx::bus::DEV_RAM_SIZE,
+            _ => dwrc_psx::bus::RAM_SIZE,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +64,10 @@ pub struct ModSection {
     /// Folder (relative) whose contents replace files on the disc by ISO path.
     #[serde(default = "default_files_dir")]
     pub files_dir: String,
+    /// Folder (relative) of replacement textures (`<upload key>.png`), drawn
+    /// instead of the game's on the host only.
+    #[serde(default = "default_textures_dir")]
+    pub textures_dir: String,
     /// GitHub repository (`owner/repo` or a github.com URL) whose Releases
     /// publish this mod as a `.zip`. Turns on update checks and the
     /// version picker in the launcher.
@@ -96,6 +124,10 @@ fn default_version() -> String {
 
 fn default_files_dir() -> String {
     "files".into()
+}
+
+fn default_textures_dir() -> String {
+    "textures".into()
 }
 
 /// Which game(s) a mod targets.
@@ -389,6 +421,11 @@ impl ModManifest {
         for l in &self.lba {
             if !root.join(&l.file).is_file() {
                 p.push(format!("LBA replacement file '{}' not found", l.file));
+            }
+        }
+        if let Some(m) = self.hardware.ram_mib {
+            if m != 2 && m != 8 {
+                p.push(format!("[hardware] ram_mib = {m}: a console has 2 (retail) or 8 (development console) MiB of RAM"));
             }
         }
         for o in &self.options {

@@ -70,6 +70,7 @@ game = "dw1"                 # dw1 | dw2 | dw3 | any — or games = ["dw1", "dw2
 serials = ["SLUS-01032"]     # optional: only these releases (see Finding addresses)
 script = "main.lua"          # optional
 files_dir = "files"          # optional, default "files"
+textures_dir = "textures"    # optional, default "textures" (replacement textures, 1.10+)
 github = "you/my-mod"        # optional: Releases carry updates (see Publishing)
 homepage = "https://…"       # optional
 categories = ["QOL"]         # 1-4 of GAMEPLAY CONTENT BALANCE ART AUDIO UI QOL
@@ -102,6 +103,9 @@ if_bytes = "27 BD FF E8"     # here match (target a specific overlay)
 lba = 123456
 file = "data/thing.bin"
 max_sectors = 40             # refuse if the data would overflow this
+
+[hardware]                   # optional: more than a retail console (1.10+)
+ram_mib = 8                  # 2 (the default) or 8: a development console's RAM
 ```
 
 When a game starts, the switched-on mods load in load order. A mod is skipped
@@ -200,6 +204,100 @@ These discs contain only the executable and a `DUMMY` file in the filesystem; al
 
 The player's image is never modified; replacements live in a virtual disc built when the game starts.
 
+## Beyond the console's limits
+
+A mod can do more than the PlayStation had room for without changing how
+the games run. Everything below either adds hardware only the mod's own code
+uses, or happens on the host where the game can't see it: with any of it on,
+the game itself still runs exactly as on a console, and check mode still
+compares the two engines on everything it does.
+
+### More RAM (1.10+)
+
+`[hardware] ram_mib = 8` fits the console with the 8 MiB of RAM Sony's
+development consoles had, instead of a retail console's 2 MiB. On a retail
+console the addresses from `0x80200000` to `0x807FFFFF` repeat the first
+2 MiB; with 8 MiB they are memory of their own, 6 MiB of it, which the games
+never touch. A mod can keep tables, models, new code and even a whole heap
+there (moving a game's heap is one hook on its `InitHeap`), and `ctx:read*`,
+`ctx:write*`, `dwrc.on_exec` and code the mod puts there all work as in the
+first 2 MiB. The console gets 8 MiB whenever one switched-on mod asks for it;
+`ctx:ram_size()` says which it has. Save states remember the size and only
+load into a game running with the same (the message says which mods to
+switch on or off). `dwrc-cli run --ram-mib 8` does the same without a mod.
+
+### Data kept with each save (1.10+)
+
+A game's save holds what the game had room for. What a mod adds (a new
+Digimon raised, a flag for a new event) goes in a **side file** next to the
+memory card instead, tied to that one save by its contents, so the save
+itself stays exactly the game's: a card copied to a console or another
+emulator still loads, without the mod's extras.
+
+| | |
+|---|---|
+| `dwrc.save_data` | a table kept with each save the game writes, and replaced by the one kept with a save when the game loads it (an empty one for a save made without the mod) |
+| `dwrc.save_ram(addr, len)` | also keep these bytes of RAM with each save, and write them back when it loads (at most 1 MiB in 64 ranges per mod; in the 8 MiB RAM, say) |
+| `dwrc.on_save(fn(ctx, info))` | after a save was written (`info.event == "saved"`) or as one is loaded (`"loaded"`, with `dwrc.save_data` and the RAM already back); `info.card` (1 or 2), `info.file` (the save file's name on the card) and `info.found` (whether this mod's data was kept with that save) |
+
+How it works: Re:Compiled follows the memory card. When the game starts
+writing, the mods' data is taken (the game gathered its own a moment before);
+when the writes end, it is stored as `saves/<game>/card1.mcd.mods/<file>/<key>.json`
+with a hash of each sector the game wrote. When the game reads those sectors
+back, unchanged, that save is being loaded and the data comes back, in the
+same frame the last sector arrives. This works however a game lays out its
+saves: Digimon World keeps one per file, Digimon World 2003 keeps three in
+one file and writes and reads each on its own. A save list that only reads a
+little of each save (names, icons, play time) loads nothing. The newest 8
+side files per card file are kept, for cards restored from a copy.
+
+### Replacement textures (1.10+)
+
+PNG files in the mod's `textures/` folder are drawn instead of the game's
+textures. The console's video memory is never touched: the picture is drawn
+a second time on the host with the replacements, and that is what the player
+sees (the side strips of widescreen too). So the game, anything it reads
+back from video memory, and check mode see the console's own.
+
+A texture is known by what the game uploads to video memory: name the file
+after the upload's key, as `dwrc-cli run … --dump-textures DIR` writes them
+out the first time each is drawn (`0123456789abcdef.png`, decoded with the
+palette it was drawn with). Edit the dumped picture and put it in
+`textures/` under the same name. Its size says how it is used:
+
+* as wide as the dump of a 4- or 8-bit texture: one pixel per texel, in any
+  colours (no palette, no 16- or 256-colour limit);
+* as wide as a 16-bit upload (a background, a screen): put in its place.
+
+Alpha 0 is transparent, 255 opaque, anything between sets the console's
+semi-transparency bit for that texel (it blends where the game draws the
+texture semi-transparent). A replacement lasts until the game uploads, fills
+or copies over its texture; a copy of the whole texture takes it along. With
+several mods, later ones in the load order win.
+
+### Sound (1.10+)
+
+`dwrc.audio` plays WAV files from the mod's folder over the game's sound:
+music, voices, anything. They are mixed into what the player hears after the
+console's sound chip, so the console never hears them. To replace the game's
+own music, leave its voices (or its CD audio) out of what the player hears:
+the console still plays them exactly as always (the game can't tell), only
+the speakers don't.
+
+| | |
+|---|---|
+| `dwrc.audio.load(file)` | decode a `.wav` file now (in the main chunk, so playing it later doesn't pause the game); returns its length in seconds |
+| `dwrc.audio.play(name, file [, opts])` | play it as `name` (playing a name again replaces that sound). `opts`: `loop` (default false), `loop_from` (seconds it loops back to, default 0), `from` (seconds to start at), `volume` (0 to 4, default 1). Up to 16 at once per mod |
+| `dwrc.audio.stop([name])` | stop that sound, or all of them |
+| `dwrc.audio.playing(name)`, `dwrc.audio.position(name)` | whether it plays, and where (seconds) |
+| `dwrc.audio.set_volume(name, v)` | change its volume |
+| `dwrc.audio.mute_voices(mask)` | leave these sound chip voices (bit 0 = voice 0 … bit 23) out of what is heard, reverb included; `0` brings them back |
+| `dwrc.audio.mute_cd(on)` | leave the CD audio (XA music and speech) out of what is heard |
+
+WAV files may be 8, 16, 24 or 32-bit PCM or 32-bit float, mono or stereo,
+any sample rate, up to 256 MiB. Sounds play in real time, also while a mod
+speeds the game up, and stop while the game is paused.
+
 ## Lua scripts
 
 Scripts run in an isolated, sandboxed Lua 5.4 state per mod (see *Safety*). The `dwrc` table:
@@ -224,6 +322,8 @@ Scripts run in an isolated, sandboxed Lua 5.4 state per mod (see *Safety*). The 
 | `dwrc.notify(text)` | show a short message over the game picture (1.3+) |
 | `dwrc.show_image(name, file [, opts])` | show a PNG from the mod's folder over the game picture until `dwrc.hide_image(name)`; showing the same `name` again moves or replaces it. `opts`: `corner` (`"top_left"`, the default, `"top_right"`, `"bottom_left"` or `"bottom_right"`), `x` and `y` (distance from that corner's edges, default 4) and `scale` (default 1). Positions and sizes are in pixels of a 320×240 grid laid over the picture, whatever resolution the game uses, so an image keeps its place and size; a 64×64 image at `scale = 0.375` covers 24×24 of the grid. Images up to 256×256 and 1 MiB, 16 per mod (1.4+) |
 | `dwrc.hide_image(name)` | take that image away again (1.4+) |
+| `dwrc.save_data`, `dwrc.save_ram`, `dwrc.on_save` | data kept with each game save (see *Data kept with each save*, 1.10+) |
+| `dwrc.audio.*` | sound played over the game's (see *Sound*, 1.10+) |
 | `dwrc.disc.read(lba [, count])` | the 2048 data bytes of `count` sectors (default 1) of the virtual disc, from `lba`, as one string: the player's disc with the changes of the mods loaded before this one (1.6+) |
 | `dwrc.disc.write(lba, data)` | replace sectors of the virtual disc with `data` (padded with zeros to whole sectors) (1.6+) |
 | `dwrc.disc.append(data)` | add `data` after the end of the disc (and anything already added there); returns the LBA it starts at (1.6+) |
@@ -264,6 +364,7 @@ The `ctx` passed to callbacks:
 | `ctx:pc()`, `ctx:set_pc(addr)` | program counter |
 | `ctx:ret(value)` | return from the current function (at its first instruction) with `v0 = value` |
 | `ctx:frame()` | frame counter (in `on_frame`) |
+| `ctx:ram_size()` | the console's RAM in bytes: 2 MiB, or 8 MiB when a mod asks for it (1.10+) |
 | `ctx:buttons()`, `ctx:pressed("Cross")` | controller state |
 | `ctx:find(pattern [, from, to])` | the first word-aligned address in RAM (from `0x80000000` to `0x80200000` by default) where `pattern` occurs, or `nil`. The pattern is 32-bit words in hex with `?` for any digit: `"27bdffc8 3c02???? 8c42????"`. Handy for finding code that sits at different addresses in each game or release |
 

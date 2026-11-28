@@ -1226,6 +1226,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha1",
  "toml",
  "zip",
 ]

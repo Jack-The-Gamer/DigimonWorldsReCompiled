@@ -120,16 +120,21 @@ impl Overlay {
 
 /// Reads a PNG (any colour type and depth) as RGBA.
 pub fn load_png(path: &Path) -> Result<Image> {
+    load_png_within(path, MAX_FILE, MAX_SIDE)
+}
+
+/// A PNG file of at most `max_file` bytes and `max_side` pixels a side, as RGBA.
+pub fn load_png_within(path: &Path, max_file: u64, max_side: u32) -> Result<Image> {
     let len = std::fs::metadata(path).with_context(|| format!("{}", path.display()))?.len();
-    if len > MAX_FILE {
-        bail!("{} is larger than {} KiB", path.display(), MAX_FILE >> 10);
+    if len > max_file {
+        bail!("{} is larger than {} KiB", path.display(), max_file >> 10);
     }
     let mut dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?));
     dec.set_transformations(png::Transformations::normalize_to_color8());
     let info = dec.read_header_info().with_context(|| format!("{} is not a PNG image", path.display()))?;
     let (width, height) = (info.width, info.height);
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
-        bail!("{} is {width}×{height}; images may be at most {MAX_SIDE}×{MAX_SIDE}", path.display());
+    if width == 0 || height == 0 || width > max_side || height > max_side {
+        bail!("{} is {width}×{height}; images may be at most {max_side}×{max_side}", path.display());
     }
     let mut reader = dec.read_info()?;
     let mut buf = vec![0; reader.output_buffer_size()];

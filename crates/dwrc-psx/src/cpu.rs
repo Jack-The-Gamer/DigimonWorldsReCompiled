@@ -300,7 +300,7 @@ impl Cpu {
     #[inline(always)]
     fn read_code(bus: &Bus, phys: u32) -> u32 {
         if phys < 0x80_0000 {
-            let i = (phys as usize) & (crate::bus::RAM_SIZE - 1);
+            let i = bus.ram_index(phys);
             u32::from_le_bytes([bus.ram[i], bus.ram[i + 1], bus.ram[i + 2], bus.ram[i + 3]])
         } else if (0x1FC0_0000..0x1FC8_0000).contains(&phys) {
             let i = (phys & 0x7FFFF) as usize;

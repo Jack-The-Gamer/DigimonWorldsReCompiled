@@ -147,6 +147,8 @@ struct Tr<'a, 'b> {
     ctx: Value,
     regs_p: Value,
     ram_p: Value,
+    /// `Bus::ram_mask`, read once per block.
+    ram_mask: Value,
     scratch_p: Value,
     cycles_p: Value,
     code_pages_p: Value,
@@ -176,6 +178,7 @@ impl<'a, 'b> Tr<'a, 'b> {
         let ld = |b: &mut FunctionBuilder, off: usize| b.ins().load(ptr, flags(), ctx, off as i32);
         let regs_p = ld(b, offset_of!(JitCtx, regs));
         let ram_p = ld(b, offset_of!(JitCtx, ram));
+        let ram_mask = b.ins().load(types::I32, flags(), ctx, offset_of!(JitCtx, ram_mask) as i32);
         let scratch_p = ld(b, offset_of!(JitCtx, scratch));
         let cycles_p = ld(b, offset_of!(JitCtx, cycles));
         let code_pages_p = ld(b, offset_of!(JitCtx, code_pages));
@@ -220,6 +223,7 @@ impl<'a, 'b> Tr<'a, 'b> {
             ctx,
             regs_p,
             ram_p,
+            ram_mask,
             scratch_p,
             cycles_p,
             code_pages_p,
@@ -428,7 +432,7 @@ impl<'a, 'b> Tr<'a, 'b> {
 
         // RAM
         self.b.switch_to_block(ram_b);
-        let off = self.b.ins().band_imm(addr, 0x1F_FFFF);
+        let off = self.b.ins().band(addr, self.ram_mask);
         let off = self.b.ins().uextend(self.ptr, off);
         let host = self.b.ins().iadd(self.ram_p, off);
         let raw = self.b.ins().load(ty, flags(), host, 0);
@@ -496,13 +500,13 @@ impl<'a, 'b> Tr<'a, 'b> {
         // RAM, cache not isolated, and not a page holding translated code.
         let t = self.b.ins().band_imm(addr, 0x5F80_0000);
         let is_ram = self.b.ins().icmp_imm(IntCC::Equal, t, 0);
-        let widx = self.b.ins().ushr_imm(addr, 18);
-        let widx = self.b.ins().band_imm(widx, 7);
+        let off = self.b.ins().band(addr, self.ram_mask);
+        let widx = self.b.ins().ushr_imm(off, 18);
         let widx = self.b.ins().uextend(self.ptr, widx);
         let woff = self.b.ins().ishl_imm(widx, 3);
         let waddr = self.b.ins().iadd(self.code_pages_p, woff);
         let word = self.b.ins().load(types::I64, flags(), waddr, 0);
-        let bit = self.b.ins().ushr_imm(addr, 12);
+        let bit = self.b.ins().ushr_imm(off, 12);
         let bit = self.b.ins().band_imm(bit, 63);
         let bit = self.b.ins().uextend(types::I64, bit);
         let sh = self.b.ins().ushr(word, bit);
@@ -515,7 +519,6 @@ impl<'a, 'b> Tr<'a, 'b> {
         self.b.seal_block(chk_b);
 
         self.b.switch_to_block(ram_b);
-        let off = self.b.ins().band_imm(addr, 0x1F_FFFF);
         let off = self.b.ins().uextend(self.ptr, off);
         let host = self.b.ins().iadd(self.ram_p, off);
         self.narrow_store(val, host, bytes);

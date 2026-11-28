@@ -2,7 +2,10 @@
 //! Drawing primitives live in [`raster`].
 
 mod raster;
+mod replace;
 mod wide;
+
+pub use replace::{rgba_to_texels, upload_key, TextureDump, TextureImage, TexturePack};
 
 pub use wide::margin as widescreen_margin;
 pub use wide::{Backdrop, Beside, UiRules};
@@ -116,6 +119,10 @@ pub struct Gpu {
     pub trace: Option<Vec<TracedPrim>>,
     /// Development: RAM address of the linked-list packet being fed (0 otherwise).
     pub packet_addr: u32,
+    /// Texture replacement (host state; see `replace`).
+    replace: Option<Box<replace::Replace>>,
+    /// Drawing into the shown VRAM (`replace`), not the console's.
+    shadowing: bool,
 }
 
 /// A primitive as drawn (development tracing, `dwrc-cli --serve gpulog`).
@@ -195,6 +202,8 @@ impl Gpu {
             backdrops: Vec::new(),
             trace: None,
             packet_addr: 0,
+            replace: None,
+            shadowing: false,
         };
         g.set_standard(standard);
         g.soft_reset();
@@ -530,14 +539,25 @@ impl Gpu {
         match op {
             0x00 | 0x03..=0x1E | 0xE0 | 0xE7..=0xFF => {}
             0x01 => {} // clear texture cache
-            0x02 => self.fill_rect(),
+            0x02 => {
+                self.fill_rect();
+                if self.replace.is_some() {
+                    self.shadow_draw(|g| g.fill_rect());
+                    let (x, y, w, h) = (self.cmd[1] & 0x3F0, (self.cmd[1] >> 16) & 0x1FF, ((self.cmd[2] & 0x3FF) + 0xF) & !0xF, (self.cmd[2] >> 16) & 0x1FF);
+                    self.replace_written(x, y, w, h);
+                }
+            }
             0x1F => self.irq_flag = true,
-            0x20..=0x3F => self.draw_polygon_cmd(),
+            0x20..=0x3F => {
+                self.draw_polygon_cmd();
+                self.shadow_draw(|g| g.draw_polygon_cmd());
+            }
             0x40..=0x5F => {
                 let shaded = op & 0x10 != 0;
                 if op & 0x08 != 0 {
                     // Polyline: draw the first segment, then stream.
                     self.draw_line_cmd();
+                    self.shadow_draw(|g| g.draw_line_cmd());
                     self.state = Gp0State::Polyline { shaded };
                     // Keep the last vertex (and colour) for the next segment.
                     let last_color = if shaded { self.cmd[2] } else { self.cmd[0] };
@@ -548,9 +568,24 @@ impl Gpu {
                     return;
                 }
                 self.draw_line_cmd();
+                self.shadow_draw(|g| g.draw_line_cmd());
             }
-            0x60..=0x7F => self.draw_rect_cmd(),
-            0x80..=0x9F => self.copy_vram(),
+            0x60..=0x7F => {
+                self.draw_rect_cmd();
+                self.shadow_draw(|g| g.draw_rect_cmd());
+            }
+            0x80..=0x9F => {
+                self.copy_vram();
+                if self.replace.is_some() {
+                    self.shadow_draw(|g| g.copy_vram());
+                    let (sx, sy, dx, dy) = (self.cmd[1] & 0x3FF, (self.cmd[1] >> 16) & 0x1FF, self.cmd[2] & 0x3FF, (self.cmd[2] >> 16) & 0x1FF);
+                    let w = ((self.cmd[3] & 0xFFFF).wrapping_sub(1) & 0x3FF) + 1;
+                    let h = (((self.cmd[3] >> 16) & 0xFFFF).wrapping_sub(1) & 0x1FF) + 1;
+                    if (sx, sy) != (dx, dy) {
+                        self.replace_copied([sx, sy, w, h], [dx, dy, w, h]);
+                    }
+                }
+            }
             0xA0..=0xBF => {
                 let x = self.cmd[1] & 0x3FF;
                 let y = (self.cmd[1] >> 16) & 0x1FF;
@@ -599,6 +634,7 @@ impl Gpu {
                 let c1 = self.cmd[2] & 0xFF_FFFF;
                 let p1 = self.cmd[3];
                 self.draw_line(p0, p1, c0, c1, true, op & 0x02 != 0);
+                self.shadow_draw(|g| g.draw_line(p0, p1, c0, c1, true, op & 0x02 != 0));
                 self.cmd.clear();
                 self.cmd.push((op << 24) | c1);
                 self.cmd.push(p1);
@@ -607,6 +643,7 @@ impl Gpu {
                 let p0 = self.cmd[1];
                 let p1 = self.cmd[2];
                 self.draw_line(p0, p1, c0, c0, false, op & 0x02 != 0);
+                self.shadow_draw(|g| g.draw_line(p0, p1, c0, c0, false, op & 0x02 != 0));
                 self.cmd.clear();
                 self.cmd.push((op << 24) | c0);
                 self.cmd.push(p1);
@@ -661,13 +698,16 @@ impl Gpu {
             let py = (y + pos / w) as usize & (VRAM_H - 1);
             let pix = (v >> (16 * i)) as u16;
             let idx = py * VRAM_W + px;
-            if !(self.mask_check && self.vram[idx] & 0x8000 != 0) {
+            let wrote = !(self.mask_check && self.vram[idx] & 0x8000 != 0);
+            if wrote {
                 self.vram[idx] = pix | ((self.mask_set as u16) << 15);
             }
+            self.replace_word(idx, wrote);
             pos += 1;
         }
         self.state = if pos >= total {
             self.wide_written(x, y, w, h, None);
+            self.replace_uploaded(x, y, w, h);
             Gp0State::Command
         } else {
             Gp0State::Upload { x, y, w, h, pos }
@@ -780,9 +820,10 @@ impl Gpu {
             return (full, d.height);
         }
         let sides = if m > 0 && !d.bpp24 { self.wide_row(d.x, d.y, d.width, m) } else { None };
+        let vram = self.shown_vram();
         for row in 0..d.height {
             let vy = ((d.y + row) & 0x1FF) as usize;
-            let line = &self.vram[vy * VRAM_W..vy * VRAM_W + VRAM_W];
+            let line = &vram[vy * VRAM_W..vy * VRAM_W + VRAM_W];
             let o = &mut out[(row * full) as usize..((row + 1) * full) as usize];
             if let Some((whole, f)) = &sides {
                 let cl = f(row);

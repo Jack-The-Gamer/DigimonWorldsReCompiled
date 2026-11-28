@@ -111,6 +111,8 @@ impl Session {
         };
         let states = StateStore::new(paths.states_dir(&ident.serial), &ident.serial, &ident.title, &bios, &bios_name);
         let mut psx = Psx::new(&bios, standard);
+        // A development console's RAM, if a mod needs it (`[hardware]`).
+        psx.set_ram_size(mod_rt.ram_size);
         psx.insert_disc(Box::new(disc) as Box<dyn SectorSource>, region);
         let sixty_hz = cfg.video.pal_60hz && crate::pal60::enable(&mut psx, &ident.serial, &exe);
 
@@ -121,6 +123,9 @@ impl Session {
         psx.bus.sio.cards[0] = Some(load_card(&c1));
         psx.bus.sio.cards[1] = if cfg.emulation.memory_card_2 { Some(load_card(&c2)) } else { None };
         let card_paths = [Some(c1), if cfg.emulation.memory_card_2 { Some(c2) } else { None }];
+        for (i, p) in card_paths.iter().enumerate() {
+            mod_rt.set_card_path(i, p.as_deref());
+        }
 
         // Fast boot skips the Sony BIOS's logo; the built-in BIOS boots the
         // disc directly anyway.
@@ -134,6 +139,8 @@ impl Session {
             EngineKind::Validate => psx.set_engine(dwrc_recomp::new_engine(dwrc_recomp::Mode::Validate)),
         }
         mod_rt.install(&mut psx);
+        // Mods' textures, drawn instead of the game's (host only).
+        psx.bus.gpu.set_texture_replacement(mod_rt.textures.clone(), false);
         let widescreen = if crate::widescreen::supported(game) { cfg.video.widescreen } else { Widescreen::Off };
         crate::widescreen::install_hooks(&mut psx, game, &exe);
         crate::widescreen::apply(&mut psx, game, widescreen, cfg.video.widescreen_ui);
@@ -267,7 +274,10 @@ impl Session {
     }
 
     pub fn take_audio(&mut self, out: &mut Vec<i16>) {
+        let from = out.len();
         self.psx.bus.spu.take_output(out);
+        // The mods' own sounds, over the console's (host only).
+        self.mods.mix_audio(&mut out[from..]);
     }
 
     /// Changes the widescreen shape (ignored by a game without widescreen)
