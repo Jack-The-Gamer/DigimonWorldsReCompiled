@@ -469,18 +469,14 @@ pub(crate) fn digi_beetle(p: &Painter, c: Pos2, h: f32, time: f64, moving: bool)
     for x in [-0.2, 0.0, 0.2f32] {
         s.push(Shape::circle_filled(body(x, 0.22 + 0.06 * (1.0 - (x * 5.0).abs())), 0.02 * h, rgb(120, 56, 12)));
     }
-    // The band with its eye and vents, then the pipes in front of it.
+    // The band with its two eyes, each in a dark square just its size.
     let band = Rect::from_min_max(body(-0.5, -0.21), body(0.5, 0.04));
     s.push(Shape::Rect(epaint::RectShape::filled(band, 0.07 * h, rgb(40, 104, 214))));
     s.push(Shape::Rect(epaint::RectShape::filled(Rect::from_min_max(body(-0.47, -0.2), body(0.47, -0.13)), 0.035 * h, rgb(98, 166, 255))));
-    s.push(Shape::Rect(epaint::RectShape::filled(Rect::from_min_max(body(-0.16, -0.16), body(0.07, -0.01)), 0.03 * h, rgb(16, 22, 60))));
-    s.push(Shape::circle_filled(body(-0.045, -0.085), 0.055 * h, rgb(232, 40, 44)));
-    s.push(Shape::circle_filled(body(-0.062, -0.102), 0.018 * h, Color32::WHITE));
-    for x in [0.15, 0.22, 0.29f32] {
-        s.push(Shape::Rect(epaint::RectShape::filled(Rect::from_min_max(body(x, -0.14), body(x + 0.035, -0.02)), 0.0, rgb(150, 226, 255))));
-    }
-    for x in [0.36, 0.43f32] {
-        s.push(Shape::Rect(epaint::RectShape::filled(Rect::from_min_max(body(x, -0.55), body(x + 0.05, -0.12)), 0.025 * h, rgb(196, 202, 214))));
+    for x in [-0.245, 0.245f32] {
+        s.push(Shape::Rect(epaint::RectShape::filled(Rect::from_center_size(body(x, -0.085), Vec2::splat(0.15 * h)), 0.03 * h, rgb(16, 22, 60))));
+        s.push(Shape::circle_filled(body(x, -0.085), 0.055 * h, rgb(232, 40, 44)));
+        s.push(Shape::circle_filled(body(x - 0.017, -0.102), 0.018 * h, Color32::WHITE));
     }
     p.extend(s);
 }
