@@ -139,11 +139,14 @@ pub struct EmulationConfig {
     pub engine: EngineKind,
     /// Insert a second memory card in slot 2.
     pub memory_card_2: bool,
+    /// DW1 Bug Fixes: fixes for bugs in Digimon World's own code, such as
+    /// the jukebox crash (see `dw1_fixes`). Off plays the game as shipped.
+    pub dw1_bug_fixes: bool,
 }
 
 impl Default for EmulationConfig {
     fn default() -> Self {
-        Self { fast_boot: true, bios: BiosMode::Auto, engine: EngineKind::Recompiled, memory_card_2: true }
+        Self { fast_boot: true, bios: BiosMode::Auto, engine: EngineKind::Recompiled, memory_card_2: true, dw1_bug_fixes: true }
     }
 }
 

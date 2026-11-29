@@ -35,7 +35,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "commands:\n  inspect <cue>\n  extract <cue> <path> <out>\n  run <bin|cue> [--bios <bin>] [--frames N] [--shots dir] [--every K] [--fast] [--input frame:button:len,...] [--mod <folder>]... [--other-disc <bin|cue>]... [--card1 F.mcd] [--ram-mib 2|8] [--dump-textures DIR] [--pal60] [--widescreen 16:9|16:10|21:9 [--widescreen-ui]] [--states DIR] [--trace-bios] [--dump-ram F] [--serve]\n  disasm <exe> <addr> <count>\n  mod validate <folder>              check a mod folder\n  mod pack <folder> [--out <dir>]    build <id>-<version>.zip for a GitHub release\n  mod install <zip> [--data <dir>] [--replace]\n  mod list [--data <dir>]\n  mod index <owner/repo | URL>       read a mod index feed\n  mod releases <owner/repo> <id>     list a mod's installable GitHub releases"
+            "commands:\n  inspect <cue>\n  extract <cue> <path> <out>\n  run <bin|cue> [--bios <bin>] [--frames N] [--shots dir] [--every K] [--fast] [--input frame:button:len,...] [--mod <folder>]... [--other-disc <bin|cue>]... [--card1 F.mcd] [--ram-mib 2|8] [--dump-textures DIR] [--pal60] [--dw1-fixes] [--widescreen 16:9|16:10|21:9 [--widescreen-ui]] [--states DIR] [--trace-bios] [--dump-ram F] [--serve]\n  disasm <exe> <addr> <count>\n  mod validate <folder>              check a mod folder\n  mod pack <folder> [--out <dir>]    build <id>-<version>.zip for a GitHub release\n  mod install <zip> [--data <dir>] [--replace]\n  mod list [--data <dir>]\n  mod index <owner/repo | URL>       read a mod index feed\n  mod releases <owner/repo> <id>     list a mod's installable GitHub releases"
         ),
     }
 }
@@ -174,6 +174,12 @@ fn run(args: &[String]) -> Result<()> {
         } else {
             println!("60 Hz: this release has no 60 Hz mode to switch on");
         }
+    }
+    // --dw1-fixes: DW1 Bug Fixes (the jukebox crash), as the launcher does by default.
+    if flag(args, "--dw1-fixes") {
+        let fixes = dwrc_runtime::dw1_fixes::patches(&ident.serial, &exe);
+        println!("DW1 Bug Fixes: {}", if fixes.is_empty() { "none for this release" } else { "on" });
+        mod_rt.patches.splice(0..0, fixes);
     }
     // Widescreen keeps Digimon World 1's field scroll inside the map (on or off at any time).
     dwrc_runtime::widescreen::install_hooks(&mut psx, ident.game, &exe);

@@ -103,6 +103,15 @@ impl Session {
         let fs = IsoFs::mount(&mut disc)?;
         let exe_entry = fs.find(&mut disc, &ident.boot_file)?.ok_or_else(|| anyhow!("boot executable missing"))?;
         let exe = PsxExe::parse(&fs.read(&mut disc, &exe_entry)?)?;
+        // DW1 Bug Fixes: written each frame with the mods' patches (first,
+        // so a mod patching the same bytes wins), also in safe mode.
+        if cfg.emulation.dw1_bug_fixes {
+            let fixes = crate::dw1_fixes::patches(&ident.serial, &exe);
+            if !fixes.is_empty() {
+                log::info!("DW1 Bug Fixes: on");
+            }
+            mod_rt.patches.splice(0..0, fixes);
+        }
 
         let (standard, region) = match ident.region {
             Region::Pal => (VideoStandard::Pal, DiscRegion::Pal),

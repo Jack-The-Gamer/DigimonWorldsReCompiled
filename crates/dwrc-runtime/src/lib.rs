@@ -4,6 +4,7 @@
 
 pub mod bios;
 pub mod config;
+pub mod dw1_fixes;
 pub mod library;
 pub mod mouse;
 pub mod pal60;

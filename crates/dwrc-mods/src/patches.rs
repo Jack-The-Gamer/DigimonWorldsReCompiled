@@ -23,6 +23,13 @@ pub fn parse_hex(s: &str) -> Result<Vec<u8>> {
 }
 
 impl MemoryPatch {
+    /// A patch written every frame while `condition` (address, bytes) holds,
+    /// as `when = "always"` with `if_address`/`if_bytes`; for the program's
+    /// own fixes (`dwrc-runtime`'s `dw1_fixes`).
+    pub fn always(address: u32, bytes: Vec<u8>, condition: Option<(u32, Vec<u8>)>) -> Self {
+        Self { address, bytes, once: false, condition, applied: false }
+    }
+
     pub fn from_def(d: &PatchDef) -> Result<Self> {
         let bytes = if let Some(b) = &d.bytes {
             parse_hex(b)?

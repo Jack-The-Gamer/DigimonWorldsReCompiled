@@ -821,6 +821,12 @@ impl App {
                 }
                 section(ui, "Emulation", |ui| {
                     changed |= ui.checkbox(&mut self.cfg.emulation.memory_card_2, "Insert a memory card in slot 2").changed();
+                    changed |= ui
+                        .checkbox(&mut self.cfg.emulation.dw1_bug_fixes, "DW1 Bug Fixes")
+                        .on_hover_text(
+                            "Fixes bugs in Digimon World's own code. Digimon World (USA): Giromon's jukebox no longer crashes the game when a long song title scrolls into view, and the ten titles too long for its list get shorter names. Untick it to play the game as shipped. Takes effect the next time the game starts.",
+                        )
+                        .changed();
                     ui.horizontal(|ui| {
                         ui.label("CPU engine");
                         changed |= ui.radio_value(&mut self.cfg.emulation.engine, EngineKind::Recompiled, "Recompiled (native)").changed();
