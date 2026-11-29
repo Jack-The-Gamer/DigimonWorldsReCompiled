@@ -192,6 +192,12 @@ impl Canvas {
         self.seq += 1;
         let seq = self.seq;
         match self.boxes.iter_mut().rev().find(|(x, _, _)| *x == b) {
+            // Drawn again in the same picture, it keeps its place in the
+            // drawing order: Digimon World 1's chart detail box has the menu
+            // window's exact bounds and is drawn last, and the window must
+            // still hold the tabs, the chart and the box's contents drawn
+            // after its first draw (else they all move by their own edges).
+            Some((_, age, _)) if *age == 0 => {}
             Some((_, age, s)) => (*age, *s) = (0, seq),
             None => self.boxes.push((b, 0, seq)),
         }
@@ -1272,6 +1278,22 @@ mod tests {
         c.regroup(&mut seen);
         assert!(!c.boxes.iter().any(|(b, _, _)| *b == [18, 120, 60, 72]));
         assert_eq!(c.boxes.len(), 2);
+    }
+
+    #[test]
+    fn a_window_drawn_again_on_top_still_holds_its_contents() {
+        // Digimon World 1's chart detail page: the menu window, its tabs on
+        // top of it near the left edge, a panel near the left edge in it, a
+        // frame in the panel, then the detail box with the window's bounds.
+        let mut c = Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups: Vec::new(), drawn: Vec::new(), since_ui: 0 };
+        let mut seen = Remembered::new();
+        let picture = [[14, 305, 34, 220], [15, 266, 16, 32], [16, 39, 36, 215], [19, 36, 39, 56], [14, 305, 34, 220], [28, 105, 43, 212]];
+        let mut moves = Vec::new();
+        for _ in 0..3 {
+            moves = picture.iter().map(|b| c.ui_shift(*b, false, &seen)[0].map_or(0, |d| d.0)).collect();
+            c.regroup(&mut seen);
+        }
+        assert!(moves.iter().all(|&d| d == 0), "{moves:?}");
     }
 
     #[test]

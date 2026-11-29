@@ -100,7 +100,9 @@ fn gcd(a: u32, b: u32) -> u32 {
 ///
 /// Digimon World 1 shares texture pages between its HUD and the map, so it
 /// goes by page and CLUT row: the clock (page 30, rows 496-499), the field
-/// status bars (page 5, rows 498-503), the battle command icon (page 31,
+/// status bars (page 5, rows 498-503, flat: the poop piles left in the
+/// field are shaded triangles on rows 501-502 and stay in the scene; next to
+/// the bars they moved with them), the battle command icon (page 31,
 /// rows 496-497), the partner's HP/MP in battle (page 30, rows 491-492) and
 /// battle text such as "Your Call" (page 27). The enemy's HP readout floats
 /// over it in the scene (page 31 row 499, digits on page 22 row 496, outline
@@ -139,7 +141,7 @@ pub fn ui_rules(game: GameId) -> Option<UiRules> {
             stretch: false,
         }),
         GameId::Dw1 => Some(UiRules {
-            pages: vec![(Some(30), 491, 499, 0, false, 0), (Some(5), 496, 511, 0, false, 0), (Some(31), 496, 498, 0, false, 0), (Some(27), 0, 511, 0, false, 0), (Some(5), 488, 495, 0, true, 8)],
+            pages: vec![(Some(30), 491, 499, 0, false, 0), (Some(5), 496, 511, 0, true, 0), (Some(31), 496, 498, 0, false, 0), (Some(27), 0, 511, 0, false, 0), (Some(5), 488, 495, 0, true, 8)],
             untextured: true,
             flat_polygons: false,
             insets: false,
