@@ -23,7 +23,7 @@ Gen1Recomp's *product* ideas are kept: one launcher, hash-verified player-suppli
 | `dwrc-mods` | Mod manifests, discovery and load planning (games, dependencies, conflicts), `.zip` install/uninstall/pack, virtual-disc file replacement, memory patches, sandboxed Lua scripting. |
 | `dwrc-modhub` | Mod indexes (GitHub-hosted feeds), update checks against mods' GitHub Releases, downloads; caching and offline fallback. |
 | `dwrc-runtime` | Paths/portable mode, library import + verification, BIOS identification, settings, play sessions. |
-| `dwrc` | Launcher and player (egui/eframe, cpal audio, gilrs gamepads). |
+| `dwrc` | Launcher and player (egui/eframe, cpal audio, gilrs gamepads). Its look is drawn in code: `theme.rs` (colours, DW3-style boxes, the DW2-style backdrop, logo lettering, the Digi-Beetle) and `fontgen.rs` (the two typefaces, built as TrueType in memory at start). |
 | `dwrc-cli` | Developer tools (inspect discs, run headless, screenshots, validation, disassembly). |
 
 ## The hardware model (`dwrc-psx`)

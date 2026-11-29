@@ -17,15 +17,8 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub(crate) const ACCENT: Color32 = Color32::from_rgb(255, 140, 26);
-pub(crate) const ACCENT_DIM: Color32 = Color32::from_rgb(120, 70, 20);
-pub(crate) const BLUE: Color32 = Color32::from_rgb(64, 156, 255);
-pub(crate) const CARD_BG: Color32 = Color32::from_rgb(28, 31, 38);
-pub(crate) const PANEL_BG: Color32 = Color32::from_rgb(18, 20, 25);
-pub(crate) const OK: Color32 = Color32::from_rgb(90, 200, 120);
-pub(crate) const WARN: Color32 = Color32::from_rgb(240, 190, 70);
-pub(crate) const BAD: Color32 = Color32::from_rgb(235, 90, 90);
-pub(crate) const MUTED: Color32 = Color32::from_rgb(150, 156, 168);
+use crate::theme;
+pub(crate) use crate::theme::{ACCENT, ACCENT_DIM, BAD, BLUE, CARD_BG, MUTED, OK, PANEL_BG, WARN};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -90,7 +83,7 @@ impl App {
         let _ = paths.ensure();
         let lib = Library::load(&paths);
         let cfg = Config::load(&paths);
-        style(&cc.egui_ctx);
+        theme::install(&cc.egui_ctx);
         let audio = AudioShared::new();
         audio.set_volume(if cfg.audio.muted { 0.0 } else { cfg.audio.volume });
         let (audio_out, audio_error) = match audio::start(audio.clone()) {
@@ -291,32 +284,48 @@ impl App {
     // Screens
     // ------------------------------------------------------------------
 
+    /// The page behind the launcher's panels (drawn first, so under them).
+    fn backdrop(&self, ctx: &egui::Context) {
+        let animated = self.cfg.launcher.animated_background;
+        let time = if animated { ctx.input(|i| i.time) } else { 0.0 };
+        theme::backdrop(&ctx.layer_painter(egui::LayerId::background()), ctx.screen_rect(), time);
+        // It drifts slowly: some twenty pictures a second, and none while
+        // another window has the keyboard.
+        if animated && ctx.input(|i| i.focused) {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
     fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top")
-            .frame(egui::Frame::default().fill(PANEL_BG).inner_margin(egui::Margin::symmetric(18, 12)))
+        self.backdrop(ctx);
+        let bar = egui::TopBottomPanel::top("top")
+            .frame(egui::Frame::default().fill(PANEL_BG).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 13 }))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("DIGIMON WORLDS").size(22.0).strong().color(Color32::WHITE));
-                    ui.label(RichText::new("Re:Compiled").size(22.0).strong().color(ACCENT));
+                    // The name, lettered like the logo, with the Digi-Beetle
+                    // beside it (smaller, then without it, in a narrow window).
+                    let room = ui.available_width();
+                    let size = if room < 840.0 { 18.0 } else { 25.0 };
+                    if room >= 700.0 {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(size * 2.7, size * 1.5), Sense::hover());
+                        theme::digi_beetle(ui.painter(), r.center() - Vec2::new(0.0, size * 0.04), size * 1.36, 0.0, false);
+                    }
+                    theme::LOGO.label(ui, "DIGIMON WORLDS", size);
+                    theme::ICE.label(ui, "Re:Compiled", size);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let close = egui::Button::new(RichText::new("Close").size(16.0).strong().color(MUTED))
-                            .fill(Color32::TRANSPARENT)
-                            .min_size(Vec2::new(96.0, 30.0));
-                        if ui.add(close).on_hover_text("Quit Digimon Worlds Re:Compiled").clicked() {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if theme::tab(ui, "Close", false, 15.0).on_hover_text("Quit Digimon Worlds Re:Compiled").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         let mod_updates = self.mods_ui.update_count();
-                        for (screen, label) in [(Screen::Settings, "⚙ Settings"), (Screen::Mods, "Mods"), (Screen::Library, "▶ Games")] {
-                            let sel = self.screen == screen;
-                            let txt = RichText::new(label).size(16.0).strong().color(if sel { Color32::WHITE } else { MUTED });
-                            let b = egui::Button::new(txt).fill(if sel { ACCENT_DIM } else { Color32::TRANSPARENT }).min_size(Vec2::new(96.0, 30.0));
-                            let mut r = ui.add(b);
+                        for (screen, label) in [(Screen::Settings, "Settings"), (Screen::Mods, "Mods"), (Screen::Library, "Games")] {
+                            let mut r = theme::tab(ui, label, self.screen == screen, 15.0);
                             if screen == Screen::Mods && mod_updates > 0 {
-                                // A count of mods with updates, beside the label.
-                                let c = egui::pos2(r.rect.center().x + 33.0, r.rect.center().y);
-                                ui.painter().circle(c, 9.0, crate::footer::UPDATE_FILL, Stroke::new(1.5_f32, PANEL_BG));
+                                // A count of mods with updates, at the label's corner.
+                                let c = egui::pos2(r.rect.right() - 3.0, r.rect.top() + 7.0);
+                                ui.painter().circle(c, 8.5, crate::footer::UPDATE_FILL, Stroke::new(1.5_f32, PANEL_BG));
                                 let n = if mod_updates > 9 { "9+".to_string() } else { mod_updates.to_string() };
-                                ui.painter().text(c, Align2::CENTER_CENTER, n, egui::FontId::proportional(12.0), Color32::WHITE);
+                                ui.painter().text(c, Align2::CENTER_CENTER, n, egui::FontId::new(11.5, theme::bold()), Color32::WHITE);
                                 let s = if mod_updates == 1 { "1 mod has an update" } else { "mods have updates" };
                                 r = r.on_hover_text(if mod_updates == 1 { s.to_string() } else { format!("{mod_updates} {s}") });
                             }
@@ -330,6 +339,7 @@ impl App {
                     });
                 });
             });
+        theme::bar_line(&ctx.layer_painter(egui::LayerId::background()), bar.response.rect, true);
     }
 
     fn library_screen(&mut self, ctx: &egui::Context) {
@@ -337,7 +347,7 @@ impl App {
         if let Some(m) = crate::footer::footer(ctx, &mut self.updater) {
             self.notify(m, true);
         }
-        egui::CentralPanel::default().frame(egui::Frame::default().fill(Color32::from_rgb(13, 14, 18)).inner_margin(24.0)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::default().inner_margin(24.0)).show(ctx, |ui| {
             let none_imported = self.lib.games.is_empty();
             let page = ui.available_rect_before_wrap();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -346,24 +356,29 @@ impl App {
                 ui.add_space(((page.height() - self.library_h) / 2.0).max(0.0));
                 let top = ui.cursor().top();
                 if none_imported {
+                    // In a box of its own, drawn behind once its size is known.
+                    let behind = ui.painter().add(egui::Shape::Noop);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("Bring your own discs").size(20.0).strong().color(Color32::WHITE));
-                        ui.label(
+                        ui.set_max_width(760.0);
+                        ui.add_space(14.0);
+                        let mut area = theme::LOGO.label(ui, "Bring your own discs", 22.0).rect;
+                        area = area.union(ui.label(
                             RichText::new(
                                 "Re:Compiled runs your own disc images: the .bin is all it needs (a .cue is optional). \
                                  A BIOS dump is optional too (add one under Settings, BIOS). Nothing is copied or modified. Point it at the folder where you keep them:",
                             )
-                            .color(MUTED),
-                        );
+                            .color(theme::TEXT),
+                        ).rect);
                         ui.add_space(6.0);
-                        if ui.add(egui::Button::new(RichText::new("Scan a folder for discs…").size(16.0).color(Color32::WHITE)).fill(ACCENT_DIM)).clicked()
-                            && self.job.is_none()
-                        {
+                        let scan = theme::primary_button(ui, "Scan a folder for discs…", 16.0, Vec2::new(0.0, 34.0));
+                        area = area.union(scan.rect);
+                        if scan.clicked() && self.job.is_none() {
                             if let Some(d) = rfd::FileDialog::new().set_title("Folder with your disc images and BIOS").pick_folder() {
                                 self.start_scan(d);
                             }
                         }
-                        ui.add_space(18.0);
+                        ui.painter().set(behind, theme::boxed(area.expand2(Vec2::new(22.0, 14.0))));
+                        ui.add_space(32.0);
                     });
                 }
                 // Cards: three across, as large as the page allows (by width
@@ -429,7 +444,7 @@ impl App {
         };
         // Text and buttons grow a little with the card.
         let k = (w / 400.0).clamp(1.0, 1.3);
-        egui::Frame::default().fill(CARD_BG).corner_radius(10.0).inner_margin(14.0).show(ui, |ui| {
+        theme::panel(ui, 14.0, |ui| {
           ui.vertical(|ui| {
             ui.set_width(w - 28.0);
             ui.spacing_mut().item_spacing = Vec2::new(8.0 * k, 7.0);
@@ -438,15 +453,15 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w - 28.0, art_h), Sense::hover());
             if let Some(t) = &thumb {
                 ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0_f32, theme::LINE_DIM), egui::StrokeKind::Inside);
             } else {
                 let p = ui.painter();
-                p.rect_filled(rect, 6.0, Color32::from_rgb(22, 26, 34));
                 let n = match g {
                     GameId::Dw1 => "1",
                     GameId::Dw2 => "2",
                     GameId::Dw3 => "3",
                 };
-                p.text(rect.center(), Align2::CENTER_CENTER, n, egui::FontId::proportional(art_h * 0.45), Color32::from_rgb(45, 52, 66));
+                theme::placeholder(p, rect, n);
                 p.text(
                     rect.center_bottom() - Vec2::new(0.0, 16.0),
                     Align2::CENTER_CENTER,
@@ -456,7 +471,7 @@ impl App {
                 );
             }
             ui.add_space(8.0);
-            ui.label(RichText::new(g.title()).size(20.0 * k).strong().color(Color32::WHITE));
+            theme::ICE.label(ui, &g.title().to_uppercase(), 19.0 * k);
             match &entry {
                 Some(e) => self.disc_picker(ui, ctx, g, e, w - 28.0, k),
                 None => {
@@ -474,12 +489,7 @@ impl App {
             ui.add_space(6.0 * k);
             ui.horizontal(|ui| {
                 let can_play = status == DiscStatus::Ready;
-                let play = ui.add_enabled(
-                    can_play,
-                    egui::Button::new(RichText::new("▶  Play").size(16.0 * k).strong().color(Color32::BLACK))
-                        .fill(ACCENT)
-                        .min_size(Vec2::new(100.0 * k, 32.0 * k)),
-                );
+                let play = ui.add_enabled_ui(can_play, |ui| theme::primary_button(ui, "▶  Play", 16.0 * k, Vec2::new(100.0 * k, 32.0 * k))).inner;
                 let small = |t: String| egui::Button::new(RichText::new(t).size(14.0 * k)).min_size(Vec2::new(0.0, 32.0 * k));
                 if play.clicked() {
                     self.start_game(g);
@@ -519,7 +529,7 @@ impl App {
         let line = format!("{}  ·  {}{arrow}", chosen.ident.title, chosen.ident.serial);
         let r = ui.add(egui::Label::new(RichText::new(line).size(13.5 * k).color(MUTED)).sense(Sense::click()).selectable(false));
         if r.hovered() || open {
-            ui.painter().set(bg, egui::Shape::rect_filled(r.rect.expand2(Vec2::new(5.0, 2.0)), 4.0, Color32::from_gray(38)));
+            ui.painter().set(bg, egui::Shape::rect_filled(r.rect.expand2(Vec2::new(5.0, 2.0)), 3.0, theme::CARD_HOVER));
         }
         let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if count < 2 {
             "The disc this game plays. Import another region or copy to choose between them here.".to_string()
@@ -541,9 +551,9 @@ impl App {
                 let shown = egui::Rect::from_min_size(ui.max_rect().min - Vec2::splat(1.0), Vec2::new(list_w + 14.0, full_h * t + 2.0));
                 ui.set_clip_rect(shown.intersect(ui.clip_rect()));
                 egui::Frame::default()
-                    .fill(Color32::from_rgb(22, 25, 32))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_gray(60)))
-                    .corner_radius(8.0)
+                    .fill(theme::INSET_BG)
+                    .stroke(Stroke::new(1.0_f32, theme::LINE))
+                    .corner_radius(theme::BOX)
                     .inner_margin(6.0)
                     .show(ui, |ui| {
                         ui.set_width(list_w);
@@ -564,11 +574,11 @@ impl App {
                                 let fill = if is_chosen {
                                     ACCENT_DIM
                                 } else if hover {
-                                    Color32::from_gray(40)
+                                    theme::CARD_HOVER
                                 } else {
                                     Color32::TRANSPARENT
                                 };
-                                egui::Frame::default().fill(fill).corner_radius(6.0).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+                                egui::Frame::default().fill(fill).corner_radius(3.0).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         // The text keeps to the card's width (long file names
@@ -577,7 +587,7 @@ impl App {
                                         ui.vertical(|ui| {
                                             ui.set_width(text_w);
                                             let name = RichText::new(format!("{}  ·  {}", e.ident.title, e.ident.serial)).size(13.5 * k);
-                                            let name = if is_chosen { name.strong().color(Color32::WHITE) } else { name.color(Color32::from_gray(210)) };
+                                            let name = if is_chosen { name.strong().color(Color32::WHITE) } else { name.color(theme::TEXT) };
                                             ui.add(egui::Label::new(name).truncate());
                                             ui.horizontal(|ui| {
                                                 ui.label(RichText::new(chip).size(12.0 * k).color(col));
@@ -642,7 +652,7 @@ impl App {
 
     fn settings_screen(&mut self, ctx: &egui::Context) {
         self.top_bar(ctx);
-        egui::CentralPanel::default().frame(egui::Frame::default().fill(Color32::from_rgb(13, 14, 18)).inner_margin(24.0)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::default().fill(theme::PAGE_VEIL).inner_margin(24.0)).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.set_max_width(720.0);
                 let mut changed = false;
@@ -894,6 +904,12 @@ impl App {
                         }
                     }
                 });
+                section(ui, "Launcher", |ui| {
+                    changed |= ui
+                        .checkbox(&mut self.cfg.launcher.animated_background, "Animated background")
+                        .on_hover_text("The digits and program text behind the launcher's pages drift slowly. Untick it to keep them still.")
+                        .changed();
+                });
                 section(ui, "Data", |ui| {
                     ui.label(format!("Saves, settings and generated data: {}", self.paths.root.display()));
                     ui.label(
@@ -951,7 +967,7 @@ impl App {
 
     fn mods_screen(&mut self, ctx: &egui::Context) {
         self.top_bar(ctx);
-        egui::CentralPanel::default().frame(egui::Frame::default().fill(Color32::from_rgb(13, 14, 18)).inner_margin(24.0)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::default().fill(theme::PAGE_VEIL).inner_margin(24.0)).show(ctx, |ui| {
             let mut env = crate::mods_page::Env { cfg: &mut self.cfg, paths: &self.paths, lib: &self.lib, running: self.emu.as_ref().map(|e| e.game) };
             if self.mods_ui.show(ui, &mut env) {
                 self.save_cfg();
@@ -1133,7 +1149,9 @@ impl App {
                     ui.painter().with_clip_rect(rect).image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                 }
             } else {
-                ui.painter().text(avail.center(), Align2::CENTER_CENTER, "Starting…", egui::FontId::proportional(20.0), MUTED);
+                let time = ui.input(|i| i.time);
+                theme::digi_beetle(ui.painter(), avail.center() - Vec2::new(0.0, 30.0), 46.0, time, true);
+                ui.painter().text(avail.center() + Vec2::new(0.0, 22.0), Align2::CENTER_CENTER, "Starting…", egui::FontId::proportional(20.0), MUTED);
             }
             if self.cfg.video.show_fps {
                 ui.painter().text(
@@ -1317,7 +1335,7 @@ impl App {
             let screen = ctx.screen_rect();
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
             p.rect_filled(screen, 0.0, Color32::from_black_alpha(190));
-            p.rect_stroke(screen.shrink(18.0), 12.0, Stroke::new(3.0_f32, ACCENT), egui::StrokeKind::Inside);
+            p.rect_stroke(screen.shrink(18.0), theme::BOX, Stroke::new(3.0_f32, ACCENT), egui::StrokeKind::Inside);
             p.text(screen.center(), Align2::CENTER_CENTER, "Drop a mod .zip to install it,\na disc image (.bin/.cue) to import it,\nor a BIOS dump to add it", egui::FontId::proportional(24.0), Color32::WHITE);
             ctx.request_repaint();
         }
@@ -1330,7 +1348,7 @@ impl App {
                 .show(ctx, |ui| {
                     ui.set_min_width(360.0);
                     ui.label(what);
-                    ui.add(egui::ProgressBar::new(f).show_percentage());
+                    theme::progress(ui, f, ui.available_width(), Some(format!("{:.0}%", f * 100.0)));
                     ui.label(RichText::new("Checking the image against known-good dumps (SHA-1)…").color(MUTED).small());
                 });
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -1343,9 +1361,9 @@ impl App {
             } else {
                 egui::Area::new(egui::Id::new("toast")).anchor(Align2::CENTER_BOTTOM, [0.0, -60.0]).show(ctx, |ui| {
                     egui::Frame::default()
-                        .fill(if *err { Color32::from_rgb(70, 24, 24) } else { Color32::from_rgb(24, 40, 30) })
-                        .stroke(Stroke::new(1.0_f32, if *err { BAD } else { OK }))
-                        .corner_radius(8.0)
+                        .fill(if *err { Color32::from_rgb(62, 14, 34) } else { Color32::from_rgb(10, 34, 52) })
+                        .stroke(Stroke::new(1.5_f32, if *err { BAD } else { OK }))
+                        .corner_radius(theme::BOX)
                         .inner_margin(12.0)
                         .show(ui, |ui| {
                             ui.set_max_width(560.0);
@@ -1411,10 +1429,9 @@ impl eframe::App for App {
 }
 
 fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::default().fill(CARD_BG).corner_radius(8.0).inner_margin(14.0).show(ui, |ui| {
+    theme::panel(ui, 14.0, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).size(16.0).strong().color(BLUE));
-        ui.add_space(4.0);
+        theme::heading(ui, title);
         add(ui);
     });
     ui.add_space(12.0);
@@ -1439,27 +1456,6 @@ fn pretty_button(b: Button) -> &'static str {
         Button::L3 => "L3",
         Button::R3 => "R3",
     }
-}
-
-fn style(ctx: &egui::Context) {
-    // Always dark. egui otherwise follows the system theme, and with a light
-    // Windows/macOS theme it drew dark text and light buttons on our dark
-    // panels.
-    ctx.set_theme(egui::ThemePreference::Dark);
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = PANEL_BG;
-    v.window_fill = Color32::from_rgb(24, 27, 33);
-    v.selection.bg_fill = ACCENT_DIM;
-    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    v.hyperlink_color = BLUE;
-    v.extreme_bg_color = Color32::from_rgb(30, 34, 42);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    ctx.set_visuals_of(egui::Theme::Light, v.clone());
-    ctx.set_visuals_of(egui::Theme::Dark, v);
-    ctx.all_styles_mut(|s| {
-        s.spacing.button_padding = Vec2::new(10.0, 5.0);
-        s.spacing.item_spacing = Vec2::new(8.0, 7.0);
-    });
 }
 
 pub(crate) fn open_folder(p: &std::path::Path) {

@@ -25,8 +25,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// An installed mod's card under the pointer (the card opens on a click).
-const CARD_HOVER: Color32 = Color32::from_rgb(35, 39, 48);
+use crate::theme::{self, CARD_HOVER};
 /// Buttons that delete something.
 const DELETE_FILL: Color32 = Color32::from_rgb(160, 48, 48);
 
@@ -42,7 +41,7 @@ pub fn game_color(g: GameId) -> Color32 {
     match g {
         GameId::Dw1 => ACCENT,
         GameId::Dw2 => BLUE,
-        GameId::Dw3 => Color32::from_rgb(120, 200, 110),
+        GameId::Dw3 => Color32::from_rgb(112, 214, 132),
     }
 }
 
@@ -467,9 +466,7 @@ impl ModsUi {
         ui.horizontal_wrapped(|ui| {
             let n = self.mods.len();
             for (t, label) in [(Tab::Installed, format!("Installed ({n})")), (Tab::Find, "Find mods".to_string())] {
-                let sel = self.tab == t;
-                let txt = RichText::new(label).size(17.0).strong().color(if sel { Color32::WHITE } else { MUTED });
-                if ui.add(egui::Button::new(txt).fill(if sel { ACCENT_DIM } else { Color32::TRANSPARENT }).min_size(Vec2::new(0.0, 32.0))).clicked() {
+                if theme::tab(ui, &label, self.tab == t, 16.0).clicked() {
                     self.tab = t;
                 }
             }
@@ -505,7 +502,7 @@ impl ModsUi {
                 ui.label(&op.label);
                 match op.progress.fraction() {
                     Some(f) => {
-                        ui.add(egui::ProgressBar::new(f).desired_width(200.0).show_percentage());
+                        theme::progress(ui, f, 220.0, Some(format!("{:.0}%", f * 100.0)));
                     }
                     None => {
                         let kb = op.progress.done.load(std::sync::atomic::Ordering::Relaxed) / 1024;
@@ -683,7 +680,7 @@ impl ModsUi {
                         .fixed_pos(p + Vec2::new(14.0, 10.0))
                         .interactable(false)
                         .show(ui.ctx(), |ui| {
-                            egui::Frame::default().fill(ACCENT_DIM).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+                            egui::Frame::default().fill(ACCENT_DIM).stroke(Stroke::new(1.0_f32, ACCENT)).corner_radius(3.0).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
                                 ui.label(RichText::new(name).strong().color(Color32::WHITE));
                             });
                         });
@@ -711,7 +708,7 @@ impl ModsUi {
                 }
             }
             for (dir, err) in &self.broken {
-                egui::Frame::default().fill(CARD_BG).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+                theme::row_frame(CARD_BG, Stroke::NONE).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new(format!("✖ {} could not be read", dir.file_name().unwrap_or_default().to_string_lossy())).color(BAD).strong());
                     ui.label(RichText::new(err).color(MUTED).small());
@@ -754,12 +751,12 @@ impl ModsUi {
             } else if expanded {
                 Stroke::new(1.0_f32, ACCENT_DIM)
             } else if hover {
-                Stroke::new(1.0_f32, Color32::from_gray(64))
+                Stroke::new(1.0_f32, theme::LINE)
             } else {
                 Stroke::NONE
             };
             let fill = if hover && !expanded { CARD_HOVER } else { CARD_BG };
-            egui::Frame::default().fill(fill).stroke(stroke).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+            theme::row_frame(fill, stroke).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{rank:>2}")).monospace().color(MUTED));
@@ -1182,7 +1179,7 @@ impl ModsUi {
                 );
                 ui.add_space(4.0);
                 for s in &self.sources {
-                    egui::Frame::default().fill(CARD_BG).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                    theme::inset_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&s.label).strong());
@@ -1488,7 +1485,7 @@ impl ModsUi {
                 ui.label(RichText::new(format!("   ⚠ not loading: {why}")).color(WARN).small());
             }
             if self.expanded.as_deref() == Some(id.as_str()) && !m.manifest.options.is_empty() {
-                egui::Frame::default().fill(Color32::from_rgb(24, 27, 33)).inner_margin(8.0).corner_radius(6.0).show(ui, |ui| {
+                theme::inset_frame().show(ui, |ui| {
                     options_editor(ui, &id, &m.manifest.options, env.cfg.mods.options.get(&id), &mut acts);
                 });
             }
@@ -1506,13 +1503,13 @@ fn compat_context(mods: &[ModInfo], lib: &Library) -> CompatContext {
 }
 
 fn tag(ui: &mut egui::Ui, s: &str, col: Color32) {
-    egui::Frame::default().stroke(Stroke::new(1.0_f32, col)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(5, 1)).show(ui, |ui| {
+    egui::Frame::default().stroke(Stroke::new(1.0_f32, col)).corner_radius(2.0).inner_margin(egui::Margin::symmetric(5, 1)).show(ui, |ui| {
         ui.label(RichText::new(s).small().color(col));
     });
 }
 
 fn banner(ui: &mut egui::Ui, col: Color32, msg: &str, extra: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::default().fill(col.gamma_multiply(0.18)).stroke(Stroke::new(1.0_f32, col)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+    egui::Frame::default().fill(col.gamma_multiply(0.18)).stroke(Stroke::new(1.0_f32, col)).corner_radius(3.0).inner_margin(8.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(msg).color(Color32::WHITE));
@@ -1582,8 +1579,7 @@ fn install_button(ui: &mut egui::Ui, e: &IndexEntry, installed: Option<&ModInfo>
             }
         }
         (None, Ok(_)) => {
-            let b = egui::Button::new(RichText::new("Install").strong().color(Color32::BLACK)).fill(ACCENT).min_size(Vec2::new(90.0, 26.0));
-            if ui.add_enabled(idle, b).clicked() {
+            if ui.add_enabled_ui(idle, |ui| theme::primary_button(ui, "Install", 14.5, Vec2::new(90.0, 26.0))).inner.clicked() {
                 acts.push(Act::InstallListing(feed.to_string(), e.id.clone()));
             }
         }
@@ -1594,7 +1590,7 @@ fn install_button(ui: &mut egui::Ui, e: &IndexEntry, installed: Option<&ModInfo>
 }
 
 fn listing_card(ui: &mut egui::Ui, src: &IndexSource, e: &IndexEntry, installed: Option<&ModInfo>, idle: bool, acts: &mut Vec<Act>) {
-    egui::Frame::default().fill(CARD_BG).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+    theme::row_frame(CARD_BG, Stroke::NONE).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             if ui.add(egui::Label::new(RichText::new(&e.title).size(16.0).strong().color(Color32::WHITE)).sense(egui::Sense::click())).on_hover_text("Details").clicked() {
@@ -1643,7 +1639,7 @@ fn listing_card(ui: &mut egui::Ui, src: &IndexSource, e: &IndexEntry, installed:
 }
 
 fn release_row(ui: &mut egui::Ui, m: &ModInfo, r: &Release, idle: bool, acts: &mut Vec<Act>) {
-    egui::Frame::default().fill(CARD_BG).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+    theme::inset_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("v{}", r.version)).strong());

@@ -8,35 +8,21 @@ mod app;
 mod audio;
 mod crt;
 mod emu;
+mod fontgen;
 mod footer;
 mod input;
 mod mods_page;
+mod theme;
 
 use eframe::egui;
 
+/// The window's icon: the middle of Digimon World's Japanese cover.
 fn icon() -> egui::IconData {
-    // A small procedurally drawn icon: an orange rounded square with a
-    // stylised "digivice" screen.
-    let n = 64u32;
-    let mut rgba = vec![0u8; (n * n * 4) as usize];
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = (x as f32 - 31.5, y as f32 - 31.5);
-            let r = 26.0f32;
-            let d = (fx.abs() - r).max(0.0).hypot((fy.abs() - r).max(0.0));
-            let i = ((y * n + x) * 4) as usize;
-            if d < 4.0 {
-                let screen = fx.abs() < 16.0 && fy.abs() < 12.0;
-                let c = if screen {
-                    [40, 180, 255]
-                } else {
-                    [255, 140, 26]
-                };
-                rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
-            }
-        }
-    }
-    egui::IconData { rgba, width: n, height: n }
+    let mut reader = png::Decoder::new(&include_bytes!("../assets/icon.png")[..]).read_info().expect("icon.png");
+    let mut rgba = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut rgba).expect("icon.png");
+    rgba.truncate(info.buffer_size());
+    egui::IconData { rgba, width: info.width, height: info.height }
 }
 
 fn main() -> eframe::Result<()> {

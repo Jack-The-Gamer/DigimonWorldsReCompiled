@@ -393,6 +393,22 @@ impl Default for UpdatesConfig {
 /// shoulder buttons moved to L1 A, L2 Q, R1 D, R2 E (were Q, A, E, D).
 /// (Gamepad bindings came later without a new version: files without them
 /// get the defaults, which are the layout gamepads had before.)
+/// How the launcher itself looks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LauncherConfig {
+    /// The digits and program text behind the launcher's pages drift (off:
+    /// they stand still, and the launcher redraws only when something
+    /// changes).
+    pub animated_background: bool,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self { animated_background: true }
+    }
+}
+
 pub const SETTINGS_VERSION: u32 = 3;
 
 /// The shoulder-button keys before settings version 3, and since.
@@ -409,6 +425,7 @@ pub struct Config {
     pub input: InputConfig,
     pub mods: ModsConfig,
     pub updates: UpdatesConfig,
+    pub launcher: LauncherConfig,
 }
 
 impl Default for Config {
@@ -421,6 +438,7 @@ impl Default for Config {
             input: InputConfig::default(),
             mods: ModsConfig::default(),
             updates: UpdatesConfig::default(),
+            launcher: LauncherConfig::default(),
         }
     }
 }

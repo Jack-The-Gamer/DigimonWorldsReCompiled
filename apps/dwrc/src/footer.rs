@@ -6,6 +6,7 @@
 //! `dwrc_modhub::app_update`; this is its user interface.
 
 use crate::app::{ACCENT, ACCENT_DIM, BAD, MUTED, OK, PANEL_BG};
+use crate::theme;
 use dwrc_modhub::app_update::{self, AppCheck, AppRelease, Install, RUNNING};
 use dwrc_modhub::{text, Hub, Progress};
 use dwrc_runtime::Paths;
@@ -167,14 +168,13 @@ impl Updater {
 
     /// The left part of the Games page footer. Returns a message to show.
     fn footer_left(&mut self, ui: &mut egui::Ui) -> Option<String> {
-        ui.label(RichText::new(format!("v{RUNNING}")).color(MUTED));
+        theme::FIGURES.label(ui, &format!("V{RUNNING}"), 15.0);
         let mut msg = None;
         match &self.task {
             Task::Downloading { progress, .. } => {
                 let f = progress.fraction().unwrap_or(0.0);
                 let v = self.available().map(|r| r.version.clone()).unwrap_or_default();
-                let bar = egui::ProgressBar::new(f).desired_width(190.0).fill(ACCENT_DIM).text(RichText::new(format!("Updating to v{v}… {:.0}%", f * 100.0)).color(Color32::WHITE));
-                let r = ui.add(bar);
+                let r = theme::progress(ui, f, 240.0, Some(format!("Updating to v{v}… {:.0}%", f * 100.0)));
                 if r.interact(Sense::click()).clicked() {
                     self.window = true;
                 }
@@ -223,7 +223,7 @@ impl Updater {
                 ui.label(RichText::new(format!("{when}You have {RUNNING}.")).color(MUTED));
                 if !rel.notes.trim().is_empty() {
                     ui.add_space(4.0);
-                    egui::Frame::default().fill(Color32::from_rgb(20, 22, 28)).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
+                    theme::inset_frame().show(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
                             ui.label(text::clean_markdown(&rel.notes, 6000));
                         });
@@ -255,7 +255,7 @@ impl Updater {
                             }
                             Task::Downloading { progress, .. } => {
                                 let f = progress.fraction().unwrap_or(0.0);
-                                ui.add(egui::ProgressBar::new(f).show_percentage());
+                                theme::progress(ui, f, ui.available_width(), Some(format!("{:.0}%", f * 100.0)));
                                 if ui.button("Cancel").clicked() {
                                     progress.cancel.store(true, Ordering::Relaxed);
                                 }
@@ -342,8 +342,8 @@ impl Updater {
 /// The Games page footer. Returns a message to show.
 pub fn footer(ctx: &egui::Context, updater: &mut Updater) -> Option<String> {
     let mut msg = None;
-    egui::TopBottomPanel::bottom("footer")
-        .frame(egui::Frame::default().fill(PANEL_BG).inner_margin(egui::Margin::symmetric(18, 10)))
+    let bar = egui::TopBottomPanel::bottom("footer")
+        .frame(egui::Frame::default().fill(PANEL_BG).inner_margin(egui::Margin { left: 18, right: 18, top: 14, bottom: 9 }))
         .show(ctx, |ui| {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 msg = updater.footer_left(ui);
@@ -357,6 +357,7 @@ pub fn footer(ctx: &egui::Context, updater: &mut Updater) -> Option<String> {
                 });
             });
         });
+    theme::bar_line(&ctx.layer_painter(egui::LayerId::background()), bar.response.rect, false);
     msg
 }
 
@@ -397,7 +398,7 @@ fn icon_button_sized(ui: &mut egui::Ui, icon: Icon, label: &str, fill: Color32, 
             fill
         };
         let p = ui.painter();
-        p.rect_filled(rect, 6.0, fill);
+        p.rect_filled(rect, 3.0, fill);
         let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + pad.x + icon_size / 2.0, rect.center().y), Vec2::splat(icon_size));
         draw_icon(p, icon, icon_rect, fill);
         p.galley(Pos2::new(icon_rect.right() + gap, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);

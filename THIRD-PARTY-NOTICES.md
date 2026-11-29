@@ -31,6 +31,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
+## Icon
+
+The program's icon (`apps/dwrc/assets/icon.png`, `icon.ico`) is cut from the
+cover of the Japanese release of Digimon World, © Bandai. It is not covered by
+Re:Compiled's MIT / Apache-2.0 licences.
+
 ## Lua
 
 Mod scripts run on [Lua 5.4](https://www.lua.org) (built into the program through
