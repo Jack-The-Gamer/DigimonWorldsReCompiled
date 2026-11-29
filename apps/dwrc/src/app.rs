@@ -834,7 +834,7 @@ impl App {
                     changed |= ui
                         .checkbox(&mut self.cfg.emulation.dw1_bug_fixes, "DW1 Bug Fixes")
                         .on_hover_text(
-                            "Fixes bugs in Digimon World's own code. Digimon World (USA): Giromon's jukebox no longer crashes the game when a long song title scrolls into view, and the ten titles too long for its list get shorter names. Untick it to play the game as shipped. Takes effect the next time the game starts.",
+                            "Fixes bugs in Digimon World's own code. Digimon World (USA): Giromon's jukebox no longer crashes the game when a long song title scrolls into view, and the ten titles too long for its list get shorter names; a won battle that lifts Brains to 700, 800, 900 or 999 no longer hangs on its results. Untick it to play the game as shipped. Takes effect the next time the game starts.",
                         )
                         .changed();
                     ui.horizontal(|ui| {

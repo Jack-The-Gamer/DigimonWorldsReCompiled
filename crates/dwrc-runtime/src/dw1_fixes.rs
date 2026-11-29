@@ -24,12 +24,35 @@
 //! Japan (SLPS-01797) has the same loop, but its titles all fit 12 columns;
 //! Europe (SLES-02914) guards the loop and its titles fit its 18 columns.
 //!
+//! **Battle results freeze at 700, 800, 900 and 999 Brains** (Digimon World
+//! (USA)). When a won battle lifts the partner's Brains past one of those, the
+//! results box adds the "MP Consumption Bonus" message
+//! (`BTL_appendMPBonusText`, in the battle overlay `BTL_REL.BIN`, loaded at
+//! 0x80052AE0). The box is done when the rows it has drawn (one per `#R` or
+//! `#W`) reach `BATTLE_END_BOX_LINE_COUNT`; the message adds 4 to the count,
+//! as in the Japanese text's four rows (Europe's has seven and adds 7), but
+//! the English text was cut to one row, `#C1MP Consumption Bonus!` +
+//! `reduced by` + `20` + `%!#W`. So the box never finishes: the battle hangs on
+//! its results for good, and the drawing runs on past the end of the text
+//! (its end check is the character `'0'`, not the terminator), filling the box
+//! with triangles. The row is also wider than the box ("MP Consumption Bonu"),
+//! and the font has no `%` (a triangle too; no other USA text uses one). The
+//! fix makes it two rows that fit, "MP Consumption" / "Bonus: -20 pct!": the
+//! first string becomes `#C1MP Consumption#R`, the second `Bonus: -`, the
+//! last (`%!#W`, in the main executable) is replaced by ` pct!#W` written in
+//! the bytes the first one freed (its load at 0x80062D4C, `addiu a1, gp,
+//! -29648`, becomes `addiu a1, a0, -0xED0` with `a0` = the text buffer), and
+//! the count becomes 2 (`addi v0, v0, 4` at 0x80062D58). The code and the
+//! text are each written while their shipped bytes are in RAM, so after
+//! every load of the battle overlay.
+//!
 //! The patches are written every frame while the USA executable is in RAM
-//! (the first two entries of `BGM_TRACK_NAMES` hold their shipped values),
-//! through the same per-frame patch list as the mods' `[[patch]]`
-//! (`ModRuntime::patches`), so they also come back after a reset or after
-//! loading a state made without them. Addresses from dw_decomp's `us`
-//! symbols; the executable matches it byte for byte.
+//! (the first two entries of `BGM_TRACK_NAMES` hold their shipped values) or
+//! the battle overlay is (its shipped bytes), through the same per-frame
+//! patch list as the mods' `[[patch]]` (`ModRuntime::patches`), so they also
+//! come back after a reset or after loading a state made without them.
+//! Addresses from dw_decomp's `us` symbols; the executable and the overlay
+//! match it byte for byte.
 
 use dwrc_disc::PsxExe;
 use dwrc_mods::patches::MemoryPatch;
@@ -84,6 +107,44 @@ const TITLES: [(usize, u32, &str, &str); 10] = [
     (53, 0x8012_FBD0, "Competition Battle Opponent's Entrance Theme", "Opponent Entrance Theme"),
 ];
 
+/// The end of `BTL_appendMPBonusText`: `strcat(BTL_END_BOX_TEXTBUFFER,
+/// BTL_STR_MP_BONUS_PERCENT)`, then `BATTLE_END_BOX_LINE_COUNT += 4`.
+const MP_BONUS_CODE: u32 = 0x8006_2D40;
+const MP_BONUS_CODE_SHIPPED: [u32; 8] = [
+    0x3C04_8007, // lui   a0, 0x8007
+    0x2484_3EA0, // addiu a0, a0, 0x3EA0     BTL_END_BOX_TEXTBUFFER
+    0x0C02_4473, // jal   strcat
+    0x2785_8C30, // addiu a1, gp, -29648     "%!#W"
+    0x8782_9584, // lh    v0, -27260(gp)     BATTLE_END_BOX_LINE_COUNT
+    0x0000_0000, // nop
+    0x2042_0004, // addi  v0, v0, 4
+    0xA782_9584, // sh    v0, -27260(gp)
+];
+/// Words 3..6 fixed (written at `MP_BONUS_CODE + 12`).
+const MP_BONUS_CODE_FIXED: [u32; 4] = [
+    0x2485_F130, // addiu a1, a0, -0xED0     0x80072FD0: " pct!#W"
+    0x8782_9584,
+    0x0000_0000,
+    0x2042_0002, // addi  v0, v0, 2
+];
+
+/// `BTL_STR_MP_CONSUMPTION_BONUS` (25 bytes), 3 bytes of padding, then
+/// `BTL_STR_REDUCED_BY` (11 bytes) and 1 more.
+const MP_BONUS_TEXT: u32 = 0x8007_2FBC;
+const MP_BONUS_TEXT_SHIPPED: &[u8; 40] = b"#C1MP Consumption Bonus!\0\0\0\0reduced by\0\0";
+/// The first string at its place, the last one after it (0x80072FD0), the
+/// second at its place (0x80072FD8).
+const MP_BONUS_TEXT_FIXED: &[u8; 40] = b"#C1MP Consumption#R\0 pct!#W\0Bonus: -\0\0\0\0";
+
+/// The battle results fix (see the module notes), each part written while
+/// its own shipped bytes are in RAM.
+fn battle_results_patches() -> Vec<MemoryPatch> {
+    vec![
+        MemoryPatch::always(MP_BONUS_CODE + 12, words(&MP_BONUS_CODE_FIXED), Some((MP_BONUS_CODE, words(&MP_BONUS_CODE_SHIPPED)))),
+        MemoryPatch::always(MP_BONUS_TEXT, MP_BONUS_TEXT_FIXED.to_vec(), Some((MP_BONUS_TEXT, MP_BONUS_TEXT_SHIPPED.to_vec()))),
+    ]
+}
+
 /// `n` bytes of the executable's image at `addr`, if it has them.
 fn exe_bytes(exe: &PsxExe, addr: u32, n: usize) -> Option<&[u8]> {
     let off = addr.wrapping_sub(exe.load_addr) as usize;
@@ -114,12 +175,13 @@ pub fn patches(serial: &str, exe: &PsxExe) -> Vec<MemoryPatch> {
         exe_word(exe, TITLE_TABLE + 4 * i as u32) == Some(at)
             && exe_bytes(exe, at, old.len() + 1).is_some_and(|b| &b[..old.len()] == old.as_bytes() && b[old.len()] == 0)
     });
+    let mut out = battle_results_patches();
     let Some(guard) = exe_bytes(exe, TITLE_TABLE, 8).filter(|_| code_ok && titles_ok) else {
-        log::warn!("{serial}: unexpected executable; DW1 Bug Fixes left out");
-        return Vec::new();
+        log::warn!("{serial}: unexpected executable; the jukebox fix left out");
+        return out;
     };
     let cond = Some((TITLE_TABLE, guard.to_vec()));
-    let mut out = vec![MemoryPatch::always(PAD_WITH_SPACES, words(&PAD_FIXED), cond.clone())];
+    out.push(MemoryPatch::always(PAD_WITH_SPACES, words(&PAD_FIXED), cond.clone()));
     for &(_, at, old, new) in &TITLES {
         debug_assert!(new.len() < old.len() && new.len() <= 25 && !new.contains('\''));
         let mut b = new.as_bytes().to_vec();
@@ -213,12 +275,13 @@ mod tests {
         let exe = usa_exe();
         assert!(supported("SLUS-01032") && !supported("SLES-02914") && !supported("SLPS-01797"));
         let p = patches("SLUS-01032", &exe);
-        assert_eq!(p.len(), 1 + TITLES.len());
+        assert_eq!(p.len(), 2 + 1 + TITLES.len());
         assert!(patches("SLES-02914", &exe).is_empty());
-        // Another build of the executable is left alone.
+        // Another build of the executable keeps its jukebox (the battle
+        // results fix checks the battle overlay in RAM instead).
         let mut other = usa_exe();
         other.text[(PAD_WITH_SPACES - other.load_addr) as usize] ^= 1;
-        assert!(patches("SLUS-01032", &other).is_empty());
+        assert_eq!(patches("SLUS-01032", &other).len(), 2);
 
         // The patches wait for the executable to be in RAM, then write.
         let bios = vec![0u8; 512 * 1024];
@@ -241,5 +304,50 @@ mod tests {
         let got: Vec<u8> = (0..=new.len() as u32).map(|i| psx.bus.peek8(at + i)).collect();
         assert_eq!(&got[..new.len()], new.as_bytes());
         assert_eq!(got[new.len()], 0);
+    }
+
+    /// The rows `BTL_drawBattleEndText` (USA) counts in a text: one per
+    /// `#R` or `#W`.
+    fn rows(text: &[u8]) -> usize {
+        text.windows(2).filter(|w| w == b"#R" || w == b"#W").count()
+    }
+
+    #[test]
+    fn the_mp_bonus_message_has_as_many_rows_as_it_counts() {
+        let (shipped, fixed) = (MP_BONUS_TEXT_SHIPPED, MP_BONUS_TEXT_FIXED);
+        let cstr = |b: &[u8]| b.iter().position(|&c| c == 0).map(|n| b[..n].to_vec()).unwrap();
+        // The message: the first and second strings, the percentage, the last.
+        let shipped_message = [cstr(&shipped[..]), cstr(&shipped[28..]), b"20".to_vec(), b"%!#W".to_vec()].concat();
+        assert_eq!(rows(&shipped_message), 1); // but it counts 4: the freeze
+        assert_eq!(MP_BONUS_CODE_SHIPPED[6] & 0xFFFF, 4);
+        // The last string's new address: a0 (the text buffer) - 0xED0.
+        let last = (0x8007_3EA0u32 - 0xED0 - MP_BONUS_TEXT) as usize;
+        assert_eq!(MP_BONUS_CODE_FIXED[0] & 0xFFFF, (-0xED0i16) as u16 as u32);
+        let message = |pct: &[u8]| [cstr(&fixed[..]), cstr(&fixed[28..]), pct.to_vec(), cstr(&fixed[last..])].concat();
+        for pct in [&b"5"[..], b"10", b"15", b"20"] {
+            assert_eq!(rows(&message(pct)), (MP_BONUS_CODE_FIXED[3] & 0xFFFF) as usize);
+        }
+        assert_eq!(message(b"20"), b"#C1MP Consumption#RBonus: -20 pct!#W");
+        assert!(!fixed.contains(&b'%'));
+
+        // Written while the overlay's shipped bytes are there, once.
+        let bios = vec![0u8; 512 * 1024];
+        let mut psx = Psx::new(&bios, VideoStandard::Ntsc);
+        let mut p = battle_results_patches();
+        for (i, w) in MP_BONUS_CODE_SHIPPED.iter().enumerate() {
+            psx.bus.poke32(MP_BONUS_CODE + 4 * i as u32, *w);
+        }
+        for (i, b) in shipped.iter().enumerate() {
+            psx.bus.poke8(MP_BONUS_TEXT + i as u32, *b);
+        }
+        for x in &mut p {
+            x.apply(&mut psx.bus);
+        }
+        let code: Vec<u32> = (0..8).map(|i| psx.bus.peek32(MP_BONUS_CODE + 4 * i)).collect();
+        assert_eq!(&code[..3], &MP_BONUS_CODE_SHIPPED[..3]);
+        assert_eq!(&code[3..7], &MP_BONUS_CODE_FIXED[..]);
+        assert_eq!(code[7], MP_BONUS_CODE_SHIPPED[7]);
+        let got: Vec<u8> = (0..40).map(|i| psx.bus.peek8(MP_BONUS_TEXT + i)).collect();
+        assert_eq!(&got[..], &fixed[..]);
     }
 }
