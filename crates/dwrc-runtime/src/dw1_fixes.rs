@@ -33,17 +33,20 @@
 //! as in the Japanese text's four rows (Europe's has seven and adds 7), but
 //! the English text was cut to one row, `#C1MP Consumption Bonus!` +
 //! `reduced by` + `20` + `%!#W`. So the box never finishes: the battle hangs on
-//! its results for good, and the drawing runs on past the end of the text
-//! (its end check is the character `'0'`, not the terminator), filling the box
-//! with triangles. The row is also wider than the box ("MP Consumption Bonu"),
+//! its results for good. The drawing loop (`BTL_drawBattleEndText`) also
+//! takes the character `'0'` for the end of the text instead of the zero
+//! byte (`addiu at, zero, 48` at 0x80062EC8): it runs on past the end,
+//! filling the box with triangles, and stops for good at the first `0` in a
+//! message, so at 800 and 999 Brains ("10", "20") no line count helps
+//! (1.12.1 fixed only 700 and 900). No other text in the box has a `0`. The row is also wider than the box ("MP Consumption Bonu"),
 //! and the font has no `%` (a triangle too; no other USA text uses one). The
 //! fix makes it two rows that fit, "MP Consumption" / "Bonus: -20 pct!": the
 //! first string becomes `#C1MP Consumption#R`, the second `Bonus: -`, the
 //! last (`%!#W`, in the main executable) is replaced by ` pct!#W` written in
 //! the bytes the first one freed (its load at 0x80062D4C, `addiu a1, gp,
 //! -29648`, becomes `addiu a1, a0, -0xED0` with `a0` = the text buffer), and
-//! the count becomes 2 (`addi v0, v0, 4` at 0x80062D58). The code and the
-//! text are each written while their shipped bytes are in RAM, so after
+//! the count becomes 2 (`addi v0, v0, 4` at 0x80062D58), and the end check
+//! compares with zero. The message's code, its text and the check are each written while their shipped bytes are in RAM, so after
 //! every load of the battle overlay.
 //!
 //! The patches are written every frame while the USA executable is in RAM
@@ -136,12 +139,20 @@ const MP_BONUS_TEXT_SHIPPED: &[u8; 40] = b"#C1MP Consumption Bonus!\0\0\0\0reduc
 /// second at its place (0x80072FD8).
 const MP_BONUS_TEXT_FIXED: &[u8; 40] = b"#C1MP Consumption#R\0 pct!#W\0Bonus: -\0\0\0\0";
 
+/// `BTL_drawBattleEndText`'s end of text: `addiu at, zero, '0'`, `beq a0, at,
+/// done`, `nop`, where it should compare with zero.
+const END_CHECK: u32 = 0x8006_2EC8;
+const END_CHECK_SHIPPED: [u32; 3] = [0x2401_0030, 0x1081_0015, 0x0000_0000];
+/// The first word fixed: `addiu at, zero, 0`.
+const END_CHECK_FIXED: u32 = 0x2401_0000;
+
 /// The battle results fix (see the module notes), each part written while
 /// its own shipped bytes are in RAM.
 fn battle_results_patches() -> Vec<MemoryPatch> {
     vec![
         MemoryPatch::always(MP_BONUS_CODE + 12, words(&MP_BONUS_CODE_FIXED), Some((MP_BONUS_CODE, words(&MP_BONUS_CODE_SHIPPED)))),
         MemoryPatch::always(MP_BONUS_TEXT, MP_BONUS_TEXT_FIXED.to_vec(), Some((MP_BONUS_TEXT, MP_BONUS_TEXT_SHIPPED.to_vec()))),
+        MemoryPatch::always(END_CHECK, END_CHECK_FIXED.to_le_bytes().to_vec(), Some((END_CHECK, words(&END_CHECK_SHIPPED)))),
     ]
 }
 
@@ -275,13 +286,13 @@ mod tests {
         let exe = usa_exe();
         assert!(supported("SLUS-01032") && !supported("SLES-02914") && !supported("SLPS-01797"));
         let p = patches("SLUS-01032", &exe);
-        assert_eq!(p.len(), 2 + 1 + TITLES.len());
+        assert_eq!(p.len(), 3 + 1 + TITLES.len());
         assert!(patches("SLES-02914", &exe).is_empty());
         // Another build of the executable keeps its jukebox (the battle
         // results fix checks the battle overlay in RAM instead).
         let mut other = usa_exe();
         other.text[(PAD_WITH_SPACES - other.load_addr) as usize] ^= 1;
-        assert_eq!(patches("SLUS-01032", &other).len(), 2);
+        assert_eq!(patches("SLUS-01032", &other).len(), 3);
 
         // The patches wait for the executable to be in RAM, then write.
         let bios = vec![0u8; 512 * 1024];
@@ -306,10 +317,25 @@ mod tests {
         assert_eq!(got[new.len()], 0);
     }
 
-    /// The rows `BTL_drawBattleEndText` (USA) counts in a text: one per
-    /// `#R` or `#W`.
-    fn rows(text: &[u8]) -> usize {
-        text.windows(2).filter(|w| w == b"#R" || w == b"#W").count()
+    /// `BTL_drawBattleEndText` (USA) on a text until nothing more is drawn:
+    /// the rows counted (one per `#R` or `#W`) and the characters drawn.
+    /// `end` is the byte its end check compares with; the text's terminator
+    /// and a little of what lies behind it are given to it too.
+    fn draw(text: &[u8], end: u8) -> (usize, String) {
+        let mem = [text, b"\0C\0\0"].concat();
+        let (mut at, mut rows, mut drawn) = (0, 0, String::new());
+        while at < mem.len() {
+            match (mem[at], mem.get(at + 1)) {
+                (b'#', Some(b'C')) => at += 3,
+                (b'#', Some(b'R' | b'W')) => (at, rows) = (at + 2, rows + 1),
+                (c, _) if c == end => break,
+                (c, _) => {
+                    drawn.push(c as char);
+                    at += 1;
+                }
+            }
+        }
+        (rows, drawn)
     }
 
     #[test]
@@ -318,14 +344,22 @@ mod tests {
         let cstr = |b: &[u8]| b.iter().position(|&c| c == 0).map(|n| b[..n].to_vec()).unwrap();
         // The message: the first and second strings, the percentage, the last.
         let shipped_message = [cstr(&shipped[..]), cstr(&shipped[28..]), b"20".to_vec(), b"%!#W".to_vec()].concat();
-        assert_eq!(rows(&shipped_message), 1); // but it counts 4: the freeze
+        assert_eq!(draw(&shipped_message, b'0').0, 0); // stuck at "20", and it counts 4: the freeze
+        assert_eq!(draw(&shipped_message, 0).0, 1);
+        let end = (END_CHECK_FIXED & 0xFFFF) as u8;
+        assert_eq!((END_CHECK_SHIPPED[0] & 0xFFFF) as u8, b'0');
         assert_eq!(MP_BONUS_CODE_SHIPPED[6] & 0xFFFF, 4);
         // The last string's new address: a0 (the text buffer) - 0xED0.
         let last = (0x8007_3EA0u32 - 0xED0 - MP_BONUS_TEXT) as usize;
         assert_eq!(MP_BONUS_CODE_FIXED[0] & 0xFFFF, (-0xED0i16) as u16 as u32);
         let message = |pct: &[u8]| [cstr(&fixed[..]), cstr(&fixed[28..]), pct.to_vec(), cstr(&fixed[last..])].concat();
         for pct in [&b"5"[..], b"10", b"15", b"20"] {
-            assert_eq!(rows(&message(pct)), (MP_BONUS_CODE_FIXED[3] & 0xFFFF) as usize);
+            let (rows, drawn) = draw(&message(pct), end);
+            assert_eq!(rows, (MP_BONUS_CODE_FIXED[3] & 0xFFFF) as usize);
+            assert_eq!(drawn, format!("MP ConsumptionBonus: -{} pct!", std::str::from_utf8(pct).unwrap()));
+            // With the shipped end check the two lines alone are not enough
+            // (1.12.1): "10" and "20" stop it at their 0, before the last row.
+            assert_eq!(draw(&message(pct), b'0').0 == 2, !pct.contains(&b'0'), "{pct:?}");
         }
         assert_eq!(message(b"20"), b"#C1MP Consumption#RBonus: -20 pct!#W");
         assert!(!fixed.contains(&b'%'));
@@ -340,10 +374,14 @@ mod tests {
         for (i, b) in shipped.iter().enumerate() {
             psx.bus.poke8(MP_BONUS_TEXT + i as u32, *b);
         }
+        for (i, w) in END_CHECK_SHIPPED.iter().enumerate() {
+            psx.bus.poke32(END_CHECK + 4 * i as u32, *w);
+        }
         for x in &mut p {
             x.apply(&mut psx.bus);
         }
         let code: Vec<u32> = (0..8).map(|i| psx.bus.peek32(MP_BONUS_CODE + 4 * i)).collect();
+        assert_eq!([0, 4, 8].map(|o| psx.bus.peek32(END_CHECK + o)), [END_CHECK_FIXED, END_CHECK_SHIPPED[1], END_CHECK_SHIPPED[2]]);
         assert_eq!(&code[..3], &MP_BONUS_CODE_SHIPPED[..3]);
         assert_eq!(&code[3..7], &MP_BONUS_CODE_FIXED[..]);
         assert_eq!(code[7], MP_BONUS_CODE_SHIPPED[7]);

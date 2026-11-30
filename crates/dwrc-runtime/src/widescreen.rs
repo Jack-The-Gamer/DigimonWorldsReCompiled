@@ -141,7 +141,8 @@ pub fn ui_rules(game: GameId) -> Option<UiRules> {
             stretch: false,
         }),
         GameId::Dw1 => Some(UiRules {
-            pages: vec![(Some(30), 491, 499, 0, false, 0), (Some(5), 496, 511, 0, true, 0), (Some(31), 496, 498, 0, false, 0), (Some(27), 0, 511, 0, false, 0), (Some(5), 488, 495, 0, true, 8)],
+            // Page 30 row 482 is the battle's "PUSH" sign alone (field, tournament and Vs battles).
+            pages: vec![(Some(30), 491, 499, 0, false, 0), (Some(30), 482, 482, 0, true, 0), (Some(5), 496, 511, 0, true, 0), (Some(31), 496, 498, 0, false, 0), (Some(27), 0, 511, 0, false, 0), (Some(5), 488, 495, 0, true, 8)],
             untextured: true,
             flat_polygons: false,
             insets: false,

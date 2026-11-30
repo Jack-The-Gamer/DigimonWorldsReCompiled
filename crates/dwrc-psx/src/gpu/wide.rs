@@ -223,6 +223,10 @@ impl Canvas {
             // last pictures, growing or sliding in): with the group it lies
             // on or touches most, if any.
             .or_else(|| {
+                // A window opening in the middle, over the HUD, stays there.
+                if middle_window(b, self.width()) {
+                    return Some((0, None));
+                }
                 let touch = |g: &[i32; 4]| b[0] <= g[1] + 1 && g[0] <= b[1] + 1 && b[2] <= g[3] + 1 && g[2] <= b[3] + 1;
                 let common = |g: &[i32; 4]| (b[1].min(g[1]) - b[0].max(g[0]) + 1).max(0) as i64 * (b[3].min(g[3]) - b[2].max(g[2]) + 1).max(0) as i64;
                 self.groups.iter().filter(|(g, _, _)| touch(g)).max_by_key(|(g, _, _)| common(g)).map(|(_, dx, s)| (*dx, *s))
@@ -299,7 +303,7 @@ impl Canvas {
         }
         self.boxes.retain(|(_, age, _)| *age <= WINDOW);
         let boxes: Vec<([i32; 4], u64)> = self.boxes.iter().map(|(b, _, s)| (*b, *s)).collect();
-        let groups = anchored_groups(&group_boxes(&boxes), self.width(), self.margin);
+        let groups = anchored_groups(&group_boxes(&boxes, self.width()), self.width(), self.margin);
         // A stretched group splits at the first of its pieces that starts at
         // or after its middle, so the gap between its halves is exactly the
         // width the in-place copy fills.
@@ -326,6 +330,12 @@ fn on(p: [i32; 4], q: [i32; 4]) -> bool {
     let area = |b: [i32; 4]| (b[1] - b[0] + 1) as i64 * (b[3] - b[2] + 1) as i64;
     let common = (p[1].min(q[1]) - p[0].max(q[0]) + 1).max(0) as i64 * (p[3].min(q[3]) - p[2].max(q[2]) + 1).max(0) as i64;
     area(q) > area(p) && 4 * common >= 3 * area(p)
+}
+
+/// A window in the middle of the screen: at least 64×32, centred, and near
+/// neither edge. It has its own place, whatever HUD it is drawn over.
+fn middle_window(b: [i32; 4], width: i32) -> bool {
+    b[1] - b[0] >= 63 && b[3] - b[2] >= 31 && (b[0] + b[1] - (width - 1)).abs() <= CENTRED && b[0] > EDGE && b[1] < width - 1 - EDGE
 }
 
 /// A letter or an icon: at most 12×16.
@@ -453,11 +463,24 @@ fn anchored_groups(items: &[([i32; 4], u64)], width: i32, margin: i32) -> Vec<([
 /// Bounds of the groups of boxes that belong together (box, drawing order;
 /// x0, x1, y0, y1 inclusive): touching, and drawn close together or
 /// overlapping by no more than a sliver.
-fn group_boxes(items: &[([i32; 4], u64)]) -> Vec<([i32; 4], u64)> {
+fn group_boxes(items: &[([i32; 4], u64)], width: i32) -> Vec<([i32; 4], u64)> {
     let boxes: Vec<[i32; 4]> = items.iter().map(|(b, _)| *b).collect();
     let n = boxes.len();
     // Boxes that can hold others (windows, panels), for `covered` below.
     let holders: Vec<usize> = (0..n).filter(|&i| boxes[i][1] - boxes[i][0] >= 15 && boxes[i][3] - boxes[i][2] >= 15).collect();
+    // Windows in the middle of the screen drawn over part of a smaller piece
+    // drawn before them join nothing drawn before them (Digimon World 1's
+    // battle results, drawn right after the command icons and over the last
+    // ones, would go to the left edge with them).
+    let over: Vec<bool> = (0..n)
+        .map(|i| {
+            let w = boxes[i];
+            let area = |b: [i32; 4]| (b[1] - b[0] + 1) as i64 * (b[3] - b[2] + 1) as i64;
+            let common = |b: [i32; 4]| (w[1].min(b[1]) - w[0].max(b[0]) + 1).max(0) as i64 * (w[3].min(b[3]) - w[2].max(b[2]) + 1).max(0) as i64;
+            let partly = |b: [i32; 4]| common(b) > SLIVER && common(b) < area(b) && 4 * area(b) <= area(w);
+            middle_window(w, width) && (0..n).any(|j| items[j].1 < items[i].1 && partly(boxes[j]))
+        })
+        .collect();
     let mut parent: Vec<usize> = (0..n).collect();
     fn root(p: &mut [usize], mut i: usize) -> usize {
         while p[i] != i {
@@ -484,7 +507,7 @@ fn group_boxes(items: &[([i32; 4], u64)]) -> Vec<([i32; 4], u64)> {
             // icons the window covers, would take the HUD's move).
             let (early, late) = if items[i].1 < items[j].1 { (i, j) } else { (j, i) };
             let covered = || holders.iter().any(|&w| items[w].1 > items[early].1 && items[w].1 < items[late].1 && boxes[w] != boxes[late] && inside(boxes[late], boxes[w]));
-            if ((items[i].1.abs_diff(items[j].1) <= RUN && !nested) || (overlap <= SLIVER && !small(a) && !small(b))) && !covered() {
+            if ((items[i].1.abs_diff(items[j].1) <= RUN && !nested) || (overlap <= SLIVER && !small(a) && !small(b))) && !over[late] && !covered() {
                 let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
                 parent[ri] = rj;
             }
@@ -1051,19 +1074,19 @@ mod tests {
     #[test]
     fn groups() {
         // A box of three touching pieces spanning the screen stays one group.
-        let g = group_boxes(&[([0, 99, 0, 10], 1), ([100, 219, 0, 10], 2), ([220, 319, 0, 10], 3), ([10, 50, 100, 120], 4)]);
+        let g = group_boxes(&[([0, 99, 0, 10], 1), ([100, 219, 0, 10], 2), ([220, 319, 0, 10], 3), ([10, 50, 100, 120], 4)], 320);
         assert_eq!(g.len(), 2);
         assert!(g.iter().any(|(b, _)| *b == [0, 319, 0, 10]));
         // Side by side but drawn far apart: still one (a border's pieces).
-        assert_eq!(group_boxes(&[([0, 99, 0, 10], 1), ([100, 219, 0, 10], 50)]).len(), 1);
+        assert_eq!(group_boxes(&[([0, 99, 0, 10], 1), ([100, 219, 0, 10], 50)], 320).len(), 1);
         // One laid widely over another, drawn far apart: two elements.
-        assert_eq!(group_boxes(&[([66, 161, 13, 37], 1), ([76, 116, 17, 58], 30)]).len(), 2);
+        assert_eq!(group_boxes(&[([66, 161, 13, 37], 1), ([76, 116, 17, 58], 30)], 320).len(), 2);
     }
 
     #[test]
     fn letters_on_an_edge_stay_with_their_panel() {
         // A banner (drawn first) and a row of letters sitting on its bottom edge, drawn much later.
-        let g = group_boxes(&[([34, 321, 13, 37], 1), ([61, 68, 37, 44], 40)]);
+        let g = group_boxes(&[([34, 321, 13, 37], 1), ([61, 68, 37, 44], 40)], 320);
         assert_eq!(g.len(), 2);
     }
 
@@ -1088,15 +1111,39 @@ mod tests {
         // on the window touching the icons, all within a few pieces.
         // The first item's icon and name, drawn later, beside an icon.
         let items = [([17, 35, 20, 42], 1), ([12, 307, 19, 125], 2), ([16, 152, 24, 40], 3), ([18, 34, 60, 76], 20), ([36, 133, 26, 38], 40)];
-        let g = anchored_groups(&group_boxes(&items), 320, 53);
+        let g = anchored_groups(&group_boxes(&items, 320), 320, 53);
         let dx = |x: i32| g.iter().find(|(b, _, _)| b[0] == x).unwrap().1;
         assert_eq!((dx(17), dx(16), dx(18), dx(36)), (-53, 0, 0, 0), "{g:?}");
     }
 
     #[test]
     fn a_window_drawn_right_after_the_hud_is_its_own_group() {
-        let g = group_boxes(&[([17, 53, 20, 52], 1), ([12, 307, 19, 125], 2)]);
+        let g = group_boxes(&[([17, 53, 20, 52], 1), ([12, 307, 19, 125], 2)], 320);
         assert_eq!(g.len(), 2);
+    }
+
+    /// Digimon World 1's battle results: the command icons at the left edge,
+    /// then the window drawn over the last ones (traced pieces), and its contents.
+    #[test]
+    fn a_window_in_the_middle_drawn_over_the_hud_stays() {
+        let window = [76, 243, 45, 137];
+        let items = [([17, 28, 20, 52], 1), ([28, 42, 20, 52], 2), ([42, 56, 20, 52], 3), ([56, 70, 20, 52], 4), ([70, 84, 20, 52], 5), ([84, 98, 20, 52], 6), ([98, 109, 20, 52], 7),
+            ([20, 36, 23, 39], 8), ([34, 50, 33, 49], 9), ([48, 64, 23, 39], 10), ([62, 78, 33, 49], 11), ([76, 92, 23, 39], 12), ([90, 106, 33, 49], 13),
+            (window, 14), ([138, 187, 125, 126], 15), ([82, 130, 51, 63], 16)];
+        let groups = anchored_groups(&group_boxes(&items, 320), 320, 53);
+        // The innermost group holding the box, as a piece looks it up.
+        let dx = |b: [i32; 4]| groups.iter().find(|(g, _, _)| b[0] >= g[0] && b[1] <= g[1] && b[2] >= g[2] && b[3] <= g[3]).map(|g| g.1);
+        for (b, seq) in items {
+            assert_eq!(dx(b), Some(if seq < 14 { -53 } else { 0 }), "{b:?}");
+        }
+        // Opening (no groups for it yet), it doesn't follow the icons it touches.
+        let mut c = canvas_for_tests(groups.into_iter().filter(|g| g.1 != 0).map(|(g, dx, _)| (g, dx, None)).collect());
+        assert_eq!(c.ui_shift(window, true, &Remembered::default())[0], Some((0, None)));
+        assert_eq!(c.ui_shift([100, 116, 23, 39], false, &Remembered::default())[0], Some((-53, None)));
+    }
+
+    fn canvas_for_tests(groups: Vec<([i32; 4], i32, Option<i32>)>) -> Canvas {
+        Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups, drawn: Vec::new(), since_ui: 0 }
     }
 
     #[test]
@@ -1152,7 +1199,7 @@ mod tests {
         // Digimon World 1's save slot: a panel in the middle, and a text strip
         // drawn on it that reaches past its right end, close to the screen's edge.
         let items = [([51, 269, 44, 74], 1), ([88, 312, 60, 72], 2)];
-        assert_eq!(group_boxes(&items).len(), 2);
+        assert_eq!(group_boxes(&items, 320).len(), 2);
         let g = anchored_groups(&items, 320, 53);
         assert!(g.iter().all(|(_, dx, _)| *dx == 0), "{g:?}");
     }
