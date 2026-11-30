@@ -359,6 +359,74 @@ fn install_scroll_limits(psx: &mut Psx, game: GameId, exe: &PsxExe) -> bool {
     true
 }
 
+/// Where Digimon World 1 places the camera on entering a map, or on loading
+/// a save (dw_decomp's `initializeDrawingOffsets`, `0x800D6A4C` on
+/// SLUS-01032): having centred it on the player, it brings the horizontal
+/// scroll back between its own limits with code of its own (`0x800D6BB4`),
+/// not the function above. That code, masked like `DW1_SCROLL_LIMITS`.
+const DW1_MAP_ENTRY: [(u32, u32); 22] = {
+    const F: u32 = 0xFFFF_FFFF;
+    const A: u32 = 0xFFFF_0000;
+    [
+        (0x3C010000, A), (0x84220000, A), (0x00000000, F), (0x04410006, F), (0x00401821, F), (0x87820000, A), (0x3C010000, A), (0xA4200000, A),
+        (0x1000000D, F), (0xAF820000, A), (0x3C010000, A), (0x80220000, A), (0x00000000, F), (0x000211C0, F), (0x2042FEC0, F), (0x0043082A, F),
+        (0x10200005, F), (0x00402021, F), (0x87820000, A), (0x3C010000, A), (0xA4240000, A), (0xAF820000, A),
+    ]
+};
+
+/// The same in the Europe and Japan executables (`0x800DFA80` on SLES-02914,
+/// `0x800E1284` on SLPS-01797 rev 1).
+const DW1_MAP_ENTRY_EU_JP: [(u32, u32); 34] = {
+    const F: u32 = 0xFFFF_FFFF;
+    const A: u32 = 0xFFFF_0000;
+    [
+        (0x3C010000, A), (0x84220000, A), (0x00000000, F), (0x04410008, F), (0x00000000, F), (0x3C010000, A), (0xA4200000, A), (0x87820000, A),
+        (0x00000000, F), (0xAF820000, A), (0x10000017, F), (0x00000000, F), (0x3C010000, A), (0x84230000, A), (0x3C010000, A), (0x80220000, A),
+        (0x00000000, F), (0x000211C0, F), (0x2042FEC0, F), (0x0043082A, F), (0x1020000D, F), (0x00000000, F), (0x3C010000, A), (0x80220000, A),
+        (0x00000000, F), (0x000211C0, F), (0x2042FEC0, F), (0x00021400, F), (0x00021403, F), (0x3C010000, A), (0xA4220000, A), (0x87820000, A),
+        (0x00000000, F), (0xAF820000, A),
+    ]
+};
+
+/// Finds where Digimon World 1 limits the scroll on entering a map (see
+/// `DW1_MAP_ENTRY`), if that code works on `x`'s values.
+fn find_map_entry(exe: &PsxExe, x: &ScrollAxis) -> Option<u32> {
+    let words = code_words(exe);
+    // In either shape: the scroll's load, its size's, the companion word's
+    // store at the low end, and the loads of its bases at the low and the high end.
+    let shapes = [(&DW1_MAP_ENTRY[..], 10, 9, 5, 18), (&DW1_MAP_ENTRY_EU_JP[..], 14, 9, 7, 31)];
+    let (at, size, other, low, high) = shapes.into_iter().find_map(|(p, size, other, low, high)| Some((find_words(&words, p)?, size, other, low, high)))?;
+    let w = &words[at..];
+    let imm = |i: usize| w[i] as u16 as i16;
+    let abs = |i: usize| ((w[i] & 0xFFFF) << 16).wrapping_add(imm(i + 1) as i32 as u32);
+    let same = (abs(0), abs(size), imm(other), imm(low), imm(high)) == (x.scroll, x.size, x.other, x.low_base, x.high_base);
+    same.then_some(exe.load_addr + 4 * at as u32)
+}
+
+/// Makes Digimon World 1's camera start inside the limits `install_scroll_limits`
+/// keeps it in, while widescreen is on: entering a map near its end left it
+/// at the 4:3 limit (a black strip) until the first step, when it jumped.
+/// The hook limits the scroll just before the game does, which leaves the
+/// game nothing to change; the game then works out which of the map's tiles to
+/// load into VRAM from that place, as it does from any other.
+fn install_map_entry(psx: &mut Psx, exe: &PsxExe) -> bool {
+    let Some((x, addr)) = find_scroll_limits(exe).and_then(|(_, [x, _], _)| Some((x, find_map_entry(exe, &x)?))) else {
+        log::warn!("widescreen: Digimon World 1's camera set-up for a map not found; entering one near its end may show a black strip until the first step");
+        return false;
+    };
+    psx.bus.add_hook(
+        addr,
+        Box::new(move |cpu, bus| {
+            if let Some((num, den)) = bus.gpu.widescreen() {
+                let margin = dwrc_psx::gpu::widescreen_margin(320, num, den) as i32;
+                x.limit(bus, cpu.regs[28], margin, false);
+            }
+            HookAction::Continue
+        }),
+    );
+    true
+}
+
 /// Digimon World 1's field background loop (in `0x800D5920..0x800D5AEC` on
 /// SLUS-01032), from where it has set a tile's quad (`0x800D5A64`), as
 /// `(word, mask)` like `DW1_SCROLL_LIMITS`; `jal` targets masked too.
@@ -621,14 +689,254 @@ fn install_item_sprites(psx: &mut Psx, exe: &PsxExe) -> bool {
     true
 }
 
+/// Digimon World 1's `renderDigimon` (dw_decomp; `0x800A11A8` on SLUS-01032),
+/// from where it looks its Digimon up to where it returns if the Digimon's
+/// "on screen" flag is clear, masked like `DW1_SCROLL_LIMITS`.
+///
+/// The flag (entity +53) is the game's own, per Digimon: every tick a field's
+/// partner and NPCs set it from `entityIsOffScreen`, whose box test is the 4:3
+/// screen. It is more than drawing: an off-screen partner catches up along
+/// its path in jumps, a battle takes off-screen Digimon off the map, sounds
+/// stay silent. Menus clear the tamer's and the partner's to hide them.
+const DW1_RENDER_DIGIMON: [(u32, u32); 17] = {
+    const F: u32 = 0xFFFF_FFFF;
+    const A: u32 = 0xFFFF_0000;
+    [
+        (0x3C030000, A), (0x00112080, F), (0x24630000, A), (0xAFB00010, F), (0x00641821, F), (0x8C650000, F), (0x0080A021, F), (0x80A30034, F),
+        (0x02201021, F), (0x24010002, F), (0x10610007, F), (0x00602021, F), (0x10800000, A), (0x00000000, F), (0x80A30035, F), (0x00000000, F),
+        (0x10600000, A),
+    ]
+};
+
+/// The same in the Europe and Japan executables (`0x8009FDD4` on SLES-02914,
+/// `0x800A1864` on SLPS-01797 rev 1).
+const DW1_RENDER_DIGIMON_EU_JP: [(u32, u32); 19] = {
+    const F: u32 = 0xFFFF_FFFF;
+    const A: u32 = 0xFFFF_0000;
+    [
+        (0x00111880, F), (0x3C020000, A), (0x24420000, A), (0x00431021, F), (0x8C420000, F), (0x00000000, F), (0x80420034, F), (0x00000000, F),
+        (0x10400000, A), (0x00000000, F), (0x00111880, F), (0x3C020000, A), (0x24420000, A), (0x00431021, F), (0x8C420000, F), (0x00000000, F),
+        (0x80420035, F), (0x00000000, F), (0x10400000, A),
+    ]
+};
+
+/// Where `entityIsOffScreen` sets the GTE's matrix and looks a Digimon's
+/// radius up (`0x800D548C` on SLUS-01032): the matrix and the table's entry
+/// (a halfword; its height is the next one) are read from here. The
+/// Europe release's table has shorter entries (32 bytes, the others' 52).
+const DW1_DIGIMON_BOX: [(u32, u32); 15] = {
+    const F: u32 = 0xFFFF_FFFF;
+    const A: u32 = 0xFFFF_0000;
+    const J: u32 = 0xFC00_0000;
+    [
+        (0x3C040000, A), (0x0C000000, J), (0x24840000, A), (0x8EE20004, F), (0x8EE30000, F), (0x24550078, F), (0x00031040, F), (0x00431020, F),
+        (0x00021080, F), (0x00431020, F), (0x00021880, F), (0x3C020000, A), (0x24420000, A), (0x00431021, F), (0x845E0000, A),
+    ]
+};
+
+/// The same on SLES-02914 (`0x800DDC28`).
+const DW1_DIGIMON_BOX_EU: [(u32, u32); 14] = {
+    const F: u32 = 0xFFFF_FFFF;
+    const A: u32 = 0xFFFF_0000;
+    const J: u32 = 0xFC00_0000;
+    [
+        (0x3C040000, A), (0x24840000, A), (0x0C000000, J), (0x00000000, F), (0x8E020004, F), (0x00000000, F), (0x24510078, F), (0x8E020000, F),
+        (0x00000000, F), (0x00021940, F), (0x3C020000, A), (0x24420000, A), (0x00431021, F), (0x84420000, A),
+    ]
+};
+
+/// The same on SLPS-01797 rev 1 (`0x800DF40C`).
+const DW1_DIGIMON_BOX_JP: [(u32, u32); 18] = {
+    const F: u32 = 0xFFFF_FFFF;
+    const A: u32 = 0xFFFF_0000;
+    const J: u32 = 0xFC00_0000;
+    [
+        (0x3C040000, A), (0x24840000, A), (0x0C000000, J), (0x00000000, F), (0x8E020004, F), (0x00000000, F), (0x24510078, F), (0x8E030000, F),
+        (0x00000000, F), (0x00031040, F), (0x00431020, F), (0x00021080, F), (0x00431020, F), (0x00021880, F), (0x3C020000, A), (0x24420000, A),
+        (0x00431021, F), (0x84420000, A),
+    ]
+};
+
+/// The start of `partnerTick` (`0x800DD7B8` on SLUS-01032), on every release:
+/// its first load is the game's state (a byte off `gp`: 0 in a field).
+const DW1_GAME_STATE: [(u32, u32); 13] = {
+    const F: u32 = 0xFFFF_FFFF;
+    const A: u32 = 0xFFFF_0000;
+    [
+        (0x83820000, A), (0x00000000, F), (0x14400005, F), (0x00000000, 0), (0x83820000, A), (0x24010001, F), (0x1041000A, F), (0x00000000, F),
+        (0x8F820000, A), (0x00000000, F), (0x14400006, F), (0x00000000, F), (0x8F840000, A),
+    ]
+};
+
+/// Where `isBoxOffScreen` (doors, chests, warp crystals: only whether they are
+/// drawn) asks whether a corner is on the 320×240 screen: `li a1, 320`, then
+/// the call, which the hook is on (`0x800E20F0` on SLUS-01032).
+const DW1_BOX_CULL: [(u32, u32); 4] = [(0x24050140, 0xFFFF_FFFF), (0x0C000000, 0xFC00_0000), (0x240600F0, 0xFFFF_FFFF), (0x14400003, 0xFFFF_FFFF)];
+
+/// The same in the Europe and Japan executables (`0x800F58EC` on SLES-02914,
+/// `0x800F8928` on SLPS-01797 rev 1).
+const DW1_BOX_CULL_EU_JP: [(u32, u32); 5] = [(0x24050140, 0xFFFF_FFFF), (0x240600F0, 0xFFFF_FFFF), (0x0C000000, 0xFC00_0000), (0x00000000, 0xFFFF_FFFF), (0x14400004, 0xFFFF_FFFF)];
+
+/// Digimon World 1's drawing of a field's Digimon, in an executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FieldDigimon {
+    /// The hook (`renderDigimon`'s branch on the "on screen" flag) and the register with the flag.
+    hook: u32,
+    flag: usize,
+    /// The instructions (`lui`, `addiu`) with the entity table's address, and
+    /// with the radius table's. Read from RAM each time: a mod that makes room
+    /// for more Digimon moves tables.
+    entities: (u32, u32),
+    radius: (u32, u32),
+    /// Added to the radius table's address, and its entries' size.
+    radius_at: i16,
+    size: u32,
+    /// The GTE matrix `entityIsOffScreen` uses.
+    matrix: u32,
+    /// The game's state and the drawing offset (words), gp-relative.
+    state: i16,
+    offset: [i16; 2],
+}
+
+/// How far inside the 4:3 screen's left and right edges (pixels) a Digimon
+/// whose flag is clear is taken to be hidden on purpose. The flag is set
+/// before the camera moves, so at the edge it can be a picture late.
+const HIDDEN_INSIDE: i32 = 32;
+
+impl FieldDigimon {
+    /// Finds it, with the scroll limits' axes for the drawing offset.
+    fn find(exe: &PsxExe) -> Option<Self> {
+        let words = code_words(exe);
+        let addr = |i: usize| exe.load_addr + 4 * i as u32;
+        let (hook, flag, entities) = match find_words(&words, &DW1_RENDER_DIGIMON) {
+            Some(at) => (addr(at + 16), 3, (addr(at), addr(at + 2))),
+            None => find_words(&words, &DW1_RENDER_DIGIMON_EU_JP).map(|at| (addr(at + 18), 2, (addr(at + 11), addr(at + 12))))?,
+        };
+        // Per shape: the matrix's `addiu` and the radius table's `lui` (its `addiu` follows), the radius's load, and the entries' size.
+        let shapes = [(&DW1_DIGIMON_BOX[..], 2, 11, 14, 52), (&DW1_DIGIMON_BOX_EU[..], 1, 10, 13, 32), (&DW1_DIGIMON_BOX_JP[..], 1, 14, 17, 52)];
+        let (at, lo, radius, load, size) = shapes.into_iter().find_map(|(p, lo, radius, load, size)| Some((find_words(&words, p)?, lo, radius, load, size)))?;
+        let (_, [x, y], _) = find_scroll_limits(exe)?;
+        Some(FieldDigimon {
+            hook,
+            flag,
+            entities,
+            radius: (addr(at + radius), addr(at + radius + 1)),
+            radius_at: words[at + load] as u16 as i16,
+            size,
+            matrix: lui_addiu(words[at], words[at + lo]),
+            state: words[find_words(&words, &DW1_GAME_STATE)?] as u16 as i16,
+            offset: [x.other, y.other],
+        })
+    }
+
+    /// Whether a Digimon the game takes for off screen stands in the wide
+    /// picture's strips of `margin` pixels: the box test of
+    /// `entityIsOffScreen`, done by the host on a copy of the GTE.
+    fn in_strips(&self, cpu: &dwrc_psx::Cpu, bus: &dwrc_psx::Bus, margin: i32) -> bool {
+        let gpw = |off: i16| cpu.regs[28].wrapping_add(off as i32 as u32);
+        let s16 = |a: u32| bus.peek16(a) as i16;
+        let in_code = |(hi, lo): (u32, u32)| lui_addiu(bus.peek32(hi), bus.peek32(lo));
+        let entities = in_code(self.entities);
+        let (tamer, entity) = (bus.peek32(entities), bus.peek32(entities.wrapping_add(4 * cpu.regs[17])));
+        // Only in a field, and not while a menu hides the tamer and the partner.
+        if bus.peek8(gpw(self.state)) != 0 || tamer == 0 || entity == 0 || bus.peek8(tamer.wrapping_add(53)) != 1 {
+            return false;
+        }
+        let para = in_code(self.radius).wrapping_add(self.radius_at as i32 as u32).wrapping_add(bus.peek32(entity).wrapping_mul(self.size));
+        let (radius, height) = (s16(para) as i32, s16(para.wrapping_add(2)) as i32);
+        let location = bus.peek32(entity.wrapping_add(4)).wrapping_add(0x78);
+        let at = [0, 4, 8].map(|o| bus.peek32(location.wrapping_add(o)) as i32);
+        let mut gte = cpu.gte.clone();
+        for (i, m) in gte.rt.iter_mut().flatten().enumerate() {
+            *m = s16(self.matrix + 2 * i as u32);
+        }
+        gte.tr = [20, 24, 28].map(|o| bus.peek32(self.matrix + o) as i32);
+        let offset = self.offset.map(|o| bus.peek32(gpw(o)) as i32);
+        let (mut shown, mut inside) = (false, false);
+        for corner in 0..8 {
+            let side = |bit: i32| if corner & bit != 0 { radius } else { -radius };
+            gte.v[0] = [at[0] + side(1), at[1] - if corner & 4 != 0 { height } else { 0 }, at[2] + side(2)].map(|v| v as i16);
+            gte.execute(0x0018_0001);
+            let (sx, sy) = (gte.sxy[2][0] as i32 - (160 - offset[0]), gte.sxy[2][1] as i32 - (120 - offset[1]));
+            if sy.abs() <= 120 {
+                shown |= sx.abs() <= 160 + margin;
+                inside |= sx.abs() <= 160 - HIDDEN_INSIDE;
+            }
+        }
+        shown && !inside
+    }
+}
+
+/// The address a `lui`/`addiu` pair of instruction words makes.
+fn lui_addiu(hi: u32, lo: u32) -> u32 {
+    (hi << 16).wrapping_add(lo as u16 as i16 as i32 as u32)
+}
+
+/// Draws the Digimon that stand in the widescreen strips. The game skips those
+/// off its 4:3 screen, so at a map's end, where the camera stops the strip's
+/// width early, the partner beside the tamer was missing, and Digimon popped in
+/// and out at the 4:3 edges. The hook only changes what `renderDigimon` reads
+/// for one of them; the game's own flag (see `DW1_RENDER_DIGIMON`) stays as it
+/// was set, so the Digimon act as on a 4:3 screen.
+fn install_field_digimon(psx: &mut Psx, exe: &PsxExe) -> bool {
+    let Some(digimon) = FieldDigimon::find(exe) else {
+        log::warn!("widescreen: Digimon World 1's drawing of Digimon not found; they may be missing at the sides");
+        return false;
+    };
+    psx.bus.add_hook(
+        digimon.hook,
+        Box::new(move |cpu, bus| {
+            if let Some((num, den)) = bus.gpu.widescreen() {
+                let margin = dwrc_psx::gpu::widescreen_margin(320, num, den) as i32;
+                if cpu.regs[digimon.flag] == 0 && digimon.in_strips(cpu, bus, margin) {
+                    cpu.regs[digimon.flag] = 1;
+                }
+            }
+            HookAction::Continue
+        }),
+    );
+    true
+}
+
+/// Finds the call where Digimon World 1 asks whether a door, chest or warp
+/// crystal is on screen (see `DW1_BOX_CULL`).
+fn find_box_cull(exe: &PsxExe) -> Option<u32> {
+    let words = code_words(exe);
+    let at = find_words(&words, &DW1_BOX_CULL).map(|at| at + 1).or_else(|| find_words(&words, &DW1_BOX_CULL_EU_JP).map(|at| at + 2))?;
+    Some(exe.load_addr + 4 * at as u32)
+}
+
+/// Draws the doors, chests and warp crystals in the widescreen strips: the
+/// screen they are tested against is as wide as the picture.
+fn install_box_cull(psx: &mut Psx, exe: &PsxExe) -> bool {
+    let Some(addr) = find_box_cull(exe) else {
+        log::warn!("widescreen: Digimon World 1's test for drawing doors and chests not found; they may be missing at the sides");
+        return false;
+    };
+    psx.bus.add_hook(
+        addr,
+        Box::new(|cpu, bus| {
+            if let Some((num, den)) = bus.gpu.widescreen() {
+                cpu.regs[5] += 2 * dwrc_psx::gpu::widescreen_margin(320, num, den);
+            }
+            HookAction::Continue
+        }),
+    );
+    true
+}
+
 /// Installs what widescreen needs in a game's own code: Digimon World 1's
-/// field scroll limits, field tiles and field items. All do nothing while
-/// widescreen is off.
+/// field scroll limits (moving and on entering a map), field tiles, field
+/// items, and the Digimon, doors and chests in the strips. All
+/// do nothing while widescreen is off.
 pub fn install_hooks(psx: &mut Psx, game: GameId, exe: &PsxExe) {
     if game == GameId::Dw1 {
         install_scroll_limits(psx, game, exe);
+        install_map_entry(psx, exe);
         install_field_tiles(psx, exe);
         install_item_sprites(psx, exe);
+        install_field_digimon(psx, exe);
+        install_box_cull(psx, exe);
     }
 }
 
@@ -744,6 +1052,232 @@ mod tests {
             assert_eq!(find_scroll_limits(&exe_of(&words)), Some((0x8001_0020, axes, None)));
         }
         assert_eq!(find_scroll_limits(&exe_of(&[0; 200])), None);
+    }
+
+    /// The executables' own words where the scroll is limited on entering a
+    /// map (USA, Europe), with the axis they work on.
+    fn map_entries() -> [(Vec<u32>, ScrollAxis); 2] {
+        let words = |p: &[(u32, u32)], fields: &[u32]| {
+            let mut f = fields.iter();
+            let w = p.iter().map(|&(w, m)| if m == 0xFFFF_0000 { w | f.next().unwrap() } else { w }).collect();
+            assert!(f.next().is_none());
+            w
+        };
+        let usa = words(&DW1_MAP_ENTRY, &[0x8015, 0x0C38, 0x928A, 0x8015, 0x0C38, 0x9394, 0x8015, 0x0C3C, 0x928C, 0x8015, 0x0C38, 0x9394]);
+        let eu = words(
+            &DW1_MAP_ENTRY_EU_JP,
+            &[0x8016, 0x820C, 0x8016, 0x820C, 0x92A6, 0x94A4, 0x8016, 0x820C, 0x8016, 0x8210, 0x8016, 0x8210, 0x8016, 0x820C, 0x92A4, 0x94A4],
+        );
+        let axis = |scroll: u32, size: u32, other: u16, low: u16, high: u16| ScrollAxis { scroll, size, screen: 320, other: other as i16, low_base: low as i16, high_base: high as i16 };
+        [(usa, axis(0x8015_0C38, 0x8015_0C3C, 0x9394, 0x928A, 0x928C)), (eu, axis(0x8015_820C, 0x8015_8210, 0x94A4, 0x92A6, 0x92A4))]
+    }
+
+    /// The map entry's limits are found in either shape, and only where they
+    /// work on the scroll the other limits do.
+    #[test]
+    fn map_entry_in_both_shapes() {
+        for (words, x) in map_entries() {
+            let exe = exe_of(&[&[0; 9], &words[..], &[0; 3]].concat());
+            assert_eq!(find_map_entry(&exe, &x), Some(0x8001_0000 + 4 * 9));
+            for other in [ScrollAxis { scroll: x.scroll + 2, ..x }, ScrollAxis { size: x.size + 1, ..x }, ScrollAxis { other: x.other + 4, ..x }, ScrollAxis { low_base: x.low_base + 4, ..x }, ScrollAxis { high_base: x.high_base + 4, ..x }] {
+                assert_eq!(find_map_entry(&exe, &other), None);
+            }
+            assert_eq!(find_map_entry(&exe_of(&words[1..]), &x), None);
+        }
+    }
+
+    /// Entering a map, the camera starts inside the widescreen limits, with
+    /// its companion word on the same place; with widescreen off the game's
+    /// own limits hold.
+    #[test]
+    fn a_map_is_entered_inside_the_limits() {
+        const GP: u32 = 0x8013_BB2C;
+        for (entry, x) in map_entries() {
+            // The scroll limits' own function, with the same addresses.
+            let usa = entry.len() == DW1_MAP_ENTRY.len();
+            let shape = &DW1_LIMITS_SHAPES[if usa { 0 } else { 1 }];
+            let mut limits: Vec<u32> = shape.words.iter().map(|&(w, _)| w).collect();
+            for (at, addr) in [(shape.scroll, x.scroll), (shape.size, x.size)] {
+                let lo = addr & 0xFFFF;
+                limits[at] |= (addr >> 16) + (lo >> 15);
+                limits[at + 1] |= lo;
+            }
+            for (at, off) in [(shape.other, x.other), (shape.low_base, x.low_base), (shape.high_base, x.high_base)] {
+                limits[at] |= off as u16 as u32;
+            }
+            // Both, with a loop to stay in between them.
+            let words = [&entry[..], &[0x1000_FFFF, 0], &limits[..]].concat();
+            let run = |wide: Option<(u32, u32)>, tiles: i32, scroll: i32| {
+                let mut psx = Psx::new(&vec![0u8; 512 * 1024], dwrc_psx::VideoStandard::Ntsc);
+                for (i, w) in words.iter().enumerate() {
+                    psx.bus.poke32(0x8001_0000 + 4 * i as u32, *w);
+                }
+                assert!(install_map_entry(&mut psx, &exe_of(&words)));
+                psx.bus.gpu.set_widescreen(wide);
+                let gpw = |off: i16| GP.wrapping_add(off as i32 as u32);
+                // The bases as the game sets them for a map: half its width at
+                // the low end; scroll and companion word add up to it.
+                let (max, low) = (tiles * 128 - 320, tiles * 64);
+                psx.bus.poke8(x.size, tiles as u8);
+                psx.bus.poke16(gpw(x.low_base), low as u16);
+                psx.bus.poke16(gpw(x.high_base), (low - max) as u16);
+                psx.bus.poke16(x.scroll, scroll as u16);
+                psx.bus.poke32(gpw(x.other), (low - scroll) as u32);
+                psx.cpu.regs[28] = GP;
+                psx.cpu.set_pc(0x8001_0000);
+                psx.run_frame();
+                let at = psx.bus.peek16(x.scroll) as i16 as i32;
+                assert_eq!(psx.bus.peek32(gpw(x.other)) as i32, low - at, "{wide:?} {tiles} {scroll}");
+                at
+            };
+            // Widescreen off, 16:9 and 21:9, on a map of 5 tiles (0..=320).
+            for (wide, lo, hi) in [(None, 0, 320), (Some((4, 3)), 53, 267), (Some((7, 4)), 120, 200)] {
+                for scroll in [-200, -1, 0, 1, 52, 53, 54, 120, 160, 200, 266, 267, 268, 319, 320, 321, 500] {
+                    assert_eq!(run(wide, 5, scroll), scroll.clamp(lo, hi), "{wide:?} {scroll}");
+                }
+            }
+            // A map narrower than the wide picture (3 tiles: 0..=64) stays in its middle.
+            for scroll in [-50, 0, 32, 64, 100] {
+                assert_eq!(run(None, 3, scroll), scroll.clamp(0, 64));
+                assert_eq!(run(Some((4, 3)), 3, scroll), 32);
+                assert_eq!(run(Some((7, 4)), 3, scroll), 32);
+            }
+        }
+    }
+
+    /// The three ways the executables have what drawing Digimon needs: USA,
+    /// Europe, Japan. Each word's masked field holds its place, but the
+    /// tables' and the matrix's addresses.
+    fn digimon_exes() -> [(PsxExe, FieldDigimon); 3] {
+        let exe = |render: &[(u32, u32)], bounds: &[(u32, u32)], limits: &[(u32, u32)]| exe_of(&[filled(render), filled(bounds), filled(&DW1_GAME_STATE), filled(limits)].concat());
+        let at = |i: usize| 0x8001_0000 + 4 * i as u32;
+        let (r, e) = (DW1_RENDER_DIGIMON.len(), DW1_RENDER_DIGIMON_EU_JP.len());
+        [
+            (
+                exe(&DW1_RENDER_DIGIMON, &DW1_DIGIMON_BOX, &DW1_SCROLL_LIMITS),
+                FieldDigimon { hook: at(16), flag: 3, entities: (at(0), at(2)), radius: (at(r + 11), at(r + 12)), radius_at: 14, size: 52, matrix: 2, state: 0, offset: [11, 35] },
+            ),
+            (
+                exe(&DW1_RENDER_DIGIMON_EU_JP, &DW1_DIGIMON_BOX_EU, &DW1_SCROLL_LIMITS_EU_JP),
+                FieldDigimon { hook: at(18), flag: 2, entities: (at(11), at(12)), radius: (at(e + 10), at(e + 11)), radius_at: 13, size: 32, matrix: 1, state: 0, offset: [17, 53] },
+            ),
+            (
+                exe(&DW1_RENDER_DIGIMON_EU_JP, &DW1_DIGIMON_BOX_JP, &DW1_SCROLL_LIMITS_EU_JP),
+                FieldDigimon { hook: at(18), flag: 2, entities: (at(11), at(12)), radius: (at(e + 14), at(e + 15)), radius_at: 17, size: 52, matrix: 1, state: 0, offset: [17, 53] },
+            ),
+        ]
+    }
+
+    #[test]
+    fn field_digimon_in_three_shapes() {
+        for (exe, want) in digimon_exes() {
+            assert_eq!(FieldDigimon::find(&exe), Some(want));
+            // Without the first word it is not.
+            assert_eq!(FieldDigimon::find(&exe_of(&code_words(&exe)[1..])), None);
+        }
+        assert_eq!(FieldDigimon::find(&exe_of(&[0; 200])), None);
+    }
+
+    /// A Digimon off the 4:3 screen is drawn when it stands in the strips, its
+    /// own flag left alone; not further out, not with widescreen off, not
+    /// outside a field, not while a menu hides the tamer, and not when it was
+    /// hidden on the 4:3 screen.
+    #[test]
+    fn digimon_in_the_strips_are_drawn() {
+        const GP: u32 = 0x8004_8000;
+        for (exe, mut d) in digimon_exes() {
+            let (ents, radii, matrix, tamer, other, pos) = (0x8005_0000u32, 0x8005_1000u32, 0x8005_8000u32, 0x8005_9000u32, 0x8005_A000u32, 0x8005_B000u32);
+            // Apart from the code, and from each other.
+            (d.matrix, d.radius_at, d.state, d.offset) = (matrix, 4, 0x100, [0x110, 0x114]);
+            let shown = |wide: Option<(u32, u32)>, x: i32, y: i32, change: &dyn Fn(&mut Psx)| {
+                let mut psx = Psx::new(&vec![0u8; 512 * 1024], dwrc_psx::VideoStandard::Ntsc);
+                for (i, w) in code_words(&exe).iter().enumerate() {
+                    psx.bus.poke32(0x8001_0000 + 4 * i as u32, *w);
+                }
+                for ((hi, lo), a) in [(d.entities, ents), (d.radius, radii)] {
+                    psx.bus.poke32(hi, a >> 16);
+                    psx.bus.poke32(lo, a & 0xFFFF);
+                }
+                // Digimon 3 (type 5, radius 50, height 80) at (x, y) with
+                // nothing turned or scaled, the camera 64 left of the middle
+                // (drawing offset 224) and a pixel a unit.
+                psx.bus.poke32(ents, tamer);
+                psx.bus.poke32(ents + 12, other);
+                psx.bus.poke8(tamer + 53, 1);
+                psx.bus.poke32(other, 5);
+                psx.bus.poke32(other + 4, pos);
+                psx.bus.poke16(radii + 4 + 5 * d.size, 50);
+                psx.bus.poke16(radii + 6 + 5 * d.size, 80);
+                psx.bus.poke32(pos + 0x78, (x - 64) as u32);
+                psx.bus.poke32(pos + 0x7C, y as u32);
+                for i in [0, 4, 8] {
+                    psx.bus.poke16(matrix + 2 * i, 0x1000);
+                }
+                psx.bus.poke32(matrix + 28, 1000);
+                psx.bus.poke32(GP + 0x110, 224);
+                psx.bus.poke32(GP + 0x114, 120);
+                psx.cpu.gte.h = 1000;
+                psx.cpu.regs[28] = GP;
+                psx.cpu.regs[17] = 3;
+                psx.bus.gpu.set_widescreen(wide);
+                change(&mut psx);
+                let margin = psx.bus.gpu.widescreen().map(|(n, w)| dwrc_psx::gpu::widescreen_margin(320, n, w) as i32);
+                let before = psx.cpu.gte.clone();
+                let drawn = margin.is_some_and(|m| d.in_strips(&psx.cpu, &psx.bus, m));
+                assert_eq!(psx.cpu.gte, before);
+                drawn
+            };
+            let none = |_: &mut Psx| {};
+            let (w169, w219) = (Some((4, 3)), Some((7, 4)));
+            // Corners at z 950 and 1050: the nearer side is a little wider.
+            for side in [1, -1] {
+                assert!(shown(w169, side * 220, 0, &none), "{side}");
+                assert!(!shown(w169, side * 300, 0, &none));
+                assert!(shown(w219, side * 300, 0, &none));
+                assert!(!shown(w219, side * 400, 0, &none));
+                assert!(!shown(None, side * 220, 0, &none));
+                // Too high or low.
+                assert!(!shown(w169, side * 220, 300, &none));
+                assert!(!shown(w169, side * 220, -200, &none));
+                // Inside the 4:3 screen: hidden on purpose.
+                assert!(!shown(w219, side * 150, 0, &none));
+                assert!(!shown(w219, 0, 0, &none));
+                // A battle, a menu, no such Digimon.
+                assert!(!shown(w169, side * 220, 0, &|p| p.bus.poke8(GP + 0x100, 1)));
+                assert!(!shown(w169, side * 220, 0, &|p| p.bus.poke8(tamer + 53, 0)));
+                assert!(!shown(w169, side * 220, 0, &|p| p.cpu.regs[17] = 4));
+            }
+        }
+    }
+
+    /// The box test's call is found in either shape, and its screen is as wide
+    /// as the picture while widescreen is on.
+    #[test]
+    fn doors_and_chests_are_tested_against_the_wide_picture() {
+        for (pattern, call) in [(&DW1_BOX_CULL[..], 1u32), (&DW1_BOX_CULL_EU_JP[..], 2)] {
+            // A function to call: back at once.
+            let mut words: Vec<u32> = pattern.iter().map(|p| p.0).collect();
+            words[call as usize] |= 0x8001_0100u32 >> 2 & 0x03FF_FFFF;
+            let exe = exe_of(&words);
+            assert_eq!(find_box_cull(&exe), Some(0x8001_0000 + 4 * call));
+            let width = |wide: Option<(u32, u32)>| {
+                let mut psx = Psx::new(&vec![0u8; 512 * 1024], dwrc_psx::VideoStandard::Ntsc);
+                for (i, w) in words.iter().enumerate() {
+                    psx.bus.poke32(0x8001_0000 + 4 * i as u32, *w);
+                }
+                // Stay there.
+                psx.bus.poke32(0x8001_0100, 0x1000_FFFF);
+                assert!(install_box_cull(&mut psx, &exe));
+                psx.bus.gpu.set_widescreen(wide);
+                psx.cpu.set_pc(0x8001_0000);
+                psx.run_frame();
+                (psx.cpu.regs[5], psx.cpu.regs[6])
+            };
+            assert_eq!(width(None), (320, 240));
+            assert_eq!(width(Some((4, 3))), (426, 240));
+            assert_eq!(width(Some((7, 4))), (560, 240));
+        }
+        assert_eq!(find_box_cull(&exe_of(&[0x2405_0140, 0x2406_00F0, 0])), None);
     }
 
     /// Both ways the executables have the field background loop are found:
