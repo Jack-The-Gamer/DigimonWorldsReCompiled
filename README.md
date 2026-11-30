@@ -64,6 +64,7 @@ Keys and gamepad buttons can be rebound in **Settings → Controls**: click a bi
 | Digimon World 2003 card battle | the folder or card clicked: the highlight moves there and it is picked. In a deck laid out to pick from, the first click highlights the card and a second click on it takes it | back; **No** on a question |
 | Yes/no questions | the answer clicked | **No** (Digimon World 2003) |
 | Digimon World 2003's save and load screens | the first click picks a save, a second click on it takes it | back |
+| Digimon World 1's Pause box (Start) | goes on with the game | goes on with the game |
 | Title screens, movies | Start (and on Digimon World 2003's title, New Game or Continue as clicked) | |
 | Digimon World 2003's language screen (European disc) | the language clicked | |
 

@@ -7,6 +7,8 @@
 //!
 //! * Field and dialogue: left presses confirm, right the menu button.
 //! * The title's "Press Start Button" and movies: left presses Start.
+//! * The game's own Pause box (Start): any click presses Start, back to the
+//!   game.
 //! * Lists with the selection cursor (`renderSelectionCursor`: the
 //!   inventory and its boxes, dialogue choices, shops) or the title screen's
 //!   highlight (`renderMenuSelector`: the title and memory card menus): left
@@ -34,6 +36,8 @@ struct Addrs {
     polled_input: u32,
     world_objects: u32,
     game_state: u32,
+    /// `PAUSE_STATE` (u8): 1 while the game is paused with Start.
+    pause_state: u32,
     combat_data_ptr: u32,
     ui_box_data: u32,
     is_in_menu: u32,
@@ -90,6 +94,7 @@ const VERSIONS: [Addrs; 3] = [
         polled_input: 0x80134EE4,
         world_objects: 0x80137418,
         game_state: 0x80134F0A,
+        pause_state: 0x80134E79,
         combat_data_ptr: 0x80134D4C,
         ui_box_data: 0x8013D390,
         is_in_menu: 0x80134EF0,
@@ -133,6 +138,7 @@ const VERSIONS: [Addrs; 3] = [
         polled_input: 0x8013C0BC,
         world_objects: 0x8013E3F8,
         game_state: 0x8013C0DA,
+        pause_state: 0x8013C008,
         combat_data_ptr: 0x8013BE1C,
         ui_box_data: 0x80144958,
         is_in_menu: 0x8013C0C0,
@@ -176,6 +182,7 @@ const VERSIONS: [Addrs; 3] = [
         polled_input: 0x8013ECE0,
         world_objects: 0x8014111C,
         game_state: 0x8013ED06,
+        pause_state: 0x8013EC31,
         combat_data_ptr: 0x8013EA40,
         ui_box_data: 0x8014767C,
         is_in_menu: 0x8013ECEC,
@@ -318,12 +325,14 @@ fn cursor(log: &CursorLog, bus: &Bus) -> Option<Rect> {
     pic.iter().rev().find(|d| d.layer == front).map(|d| d.rect)
 }
 
-/// The objects in `WORLD_OBJECTS`: (id, render function).
+/// The objects in `WORLD_OBJECTS`: (id, render function). An object removed
+/// leaves its slot free (id -1) among the others, until the next one added
+/// takes the first free slot.
 fn objects(bus: &Bus, a: &Addrs) -> Vec<(i16, u32)> {
     (0..NUM_WORLD_OBJECTS)
         .map(|i| a.world_objects + i * 12)
         .map(|o| (bus.peek16(o) as i16, bus.peek32(o + 8)))
-        .take_while(|&(id, _)| id != -1)
+        .filter(|&(id, _)| id != -1)
         .collect()
 }
 
@@ -556,10 +565,17 @@ impl Game for Dw1 {
         let objs = objects(bus, a);
         let has = |id: i16| objs.iter().any(|o| o.0 == id);
 
+        // Paused with Start: handlePause loops inside the game's frame and
+        // reads the pad for nothing but Start (VS__handlePause too), so
+        // POLLED_INPUT stands still until the game goes on.
+        if bus.peek8(a.pause_state) != 0 {
+            pad.hold(pad::START, 4);
+            return None;
+        }
         // The title's "Press Start Button", and movies (playMovie runs on its
-        // own, only the always-there object 0x404 left; it reads the pad
-        // itself and stops at Start).
-        if !c.right && (objs.iter().any(|o| o.1 == a.render_press_start) || objs.iter().all(|o| o.0 == 0x404)) {
+        // own and reads the pad itself, stopping at Start; only movies are
+        // shown in 24-bit colour).
+        if !c.right && (objs.iter().any(|o| o.1 == a.render_press_start) || bus.gpu.latched.bpp24) {
             pad.tap(pad::START);
             return None;
         }
