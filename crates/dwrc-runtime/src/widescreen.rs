@@ -89,6 +89,14 @@ fn gcd(a: u32, b: u32) -> u32 {
 /// portraits (page 12, rows 240-242) stay with their frames. Its dungeon walls are
 /// untextured, so untextured shapes are not UI there. The world map's labels
 /// share page 5 and its CLUT rows with the dungeon walls, so they stay.
+/// Its full-screen menus (Continue, and Status, Items, Digimon, Save from
+/// the world map and in dungeons) start with a backdrop of five 64×240
+/// tiles across the screen, on the last CLUT row of their half of VRAM (page
+/// 27 on the title, 7 on the world map, 31 in dungeons; the grid and signs
+/// over it are other sizes). It is UI, so it holds the whole screen in place:
+/// of the panels and letters on it only some are UI (which, depends on where
+/// the menu was opened), and those near an edge left the others. Town floors
+/// on those pages are 255 high.
 ///
 /// Digimon World 2003's memory card screens (load, save) draw their panel
 /// on pages 10 and 11 (CLUT rows 202-205 and 209-210), which hold the screen's
@@ -134,7 +142,7 @@ pub fn ui_rules(game: GameId) -> Option<UiRules> {
             stretch: true,
         }),
         GameId::Dw2 => Some(UiRules {
-            pages: vec![(Some(7), 0, 511, 48, true, 0), (Some(15), 0, 511, 48, true, 0), (Some(12), 248, 248, 0, false, 0), (Some(12), 249, 253, 24, false, 0), (Some(30), 0, 511, 0, true, 0)],
+            pages: vec![(Some(7), 0, 511, 48, true, 0), (Some(15), 0, 511, 48, true, 0), (Some(12), 248, 248, 0, false, 0), (Some(12), 249, 253, 24, false, 0), (Some(30), 0, 511, 0, true, 0), (None, 255, 255, 240, true, 239), (None, 511, 511, 240, true, 239)],
             untextured: false,
             flat_polygons: false,
             insets: false,

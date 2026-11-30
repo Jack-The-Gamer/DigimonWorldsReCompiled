@@ -191,30 +191,40 @@ impl Canvas {
     fn ui_shift(&mut self, b: [i32; 4], semi: bool, seen: &Remembered) -> Draws {
         self.seq += 1;
         let seq = self.seq;
-        match self.boxes.iter_mut().rev().find(|(x, _, _)| *x == b) {
+        let known = match self.boxes.iter_mut().rev().find(|(x, _, _)| *x == b) {
             // Drawn again in the same picture, it keeps its place in the
             // drawing order: Digimon World 1's chart detail box has the menu
             // window's exact bounds and is drawn last, and the window must
             // still hold the tabs, the chart and the box's contents drawn
             // after its first draw (else they all move by their own edges).
-            Some((_, age, _)) if *age == 0 => {}
-            Some((_, age, s)) => (*age, *s) = (0, seq),
-            None => self.boxes.push((b, 0, seq)),
-        }
+            Some((_, age, _)) if *age == 0 => true,
+            Some((_, age, s)) => {
+                (*age, *s) = (0, seq);
+                true
+            }
+            None => {
+                self.boxes.push((b, 0, seq));
+                false
+            }
+        };
         // The innermost group holding the whole piece (its own group does).
         let m = self.margin;
-        let (dx, split) = self
-            .groups
-            .iter()
-            .find(|(g, _, _)| b[0] >= g[0] && b[1] <= g[1] && b[2] >= g[2] && b[3] <= g[3])
-            .map(|(_, dx, s)| (*dx, *s))
+        let holding = |p: &[i32; 4], g: &[i32; 4]| p[0] >= g[0] && p[1] <= g[1] && p[2] >= g[2] && p[3] <= g[3];
+        let is_window = |g: &[i32; 4]| g[1] - g[0] >= 15 && g[3] - g[2] >= 15;
+        // The group of a piece not drawn before may be under a window drawn
+        // before the piece in this picture (Digimon World 1's battle item
+        // menu opening: the first item's icon lies inside the bounds of the
+        // command icons the window covers): then it goes with the window.
+        let under = |g: &[i32; 4]| !known && self.drawn.iter().rev().find(|(w, _)| *w != b && is_window(w) && holding(&b, w)).is_some_and(|(w, _)| !holding(w, g));
+        let (dx, split) = column(b, self.y2 - self.y1 + 1)
+            .then_some((0, None))
+            .or_else(|| self.groups.iter().find(|(g, _, _)| holding(&b, g)).filter(|(g, _, s)| s.is_some() || !under(g)).map(|(_, dx, s)| (*dx, *s)))
             // A piece no group holds yet on a window drawn before it in this
             // picture (a window just opened: its contents go with it, not by
             // their own place; Digimon World 1's item list beside the left edge).
             .or_else(|| {
-                let window = |g: &[i32; 4]| g[1] - g[0] >= 15 && g[3] - g[2] >= 15;
                 let holds = |g: &[i32; 4]| g[0] - 2 <= b[0] && b[1] <= g[1] + 2 && g[2] - 2 <= b[2] && b[3] <= g[3] + 2;
-                self.drawn.iter().rev().find(|(g, _)| *g != b && window(g) && holds(g)).map(|&(_, dx)| (dx, None))
+                self.drawn.iter().rev().find(|(g, _)| *g != b && is_window(g) && holds(g)).map(|&(_, dx)| (dx, None))
             })
             // A piece seen before, in pictures since forgotten (the field HUD
             // back after a battle or a talk, or after a save state load).
@@ -223,8 +233,8 @@ impl Canvas {
             // last pictures, growing or sliding in): with the group it lies
             // on or touches most, if any.
             .or_else(|| {
-                // A window opening in the middle, over the HUD, stays there.
-                if middle_window(b, self.width()) {
+                // A window opening in the middle or across the screen, over the HUD, stays there.
+                if middle_window(b, self.width()) || spans(b, self.width()) {
                     return Some((0, None));
                 }
                 let touch = |g: &[i32; 4]| b[0] <= g[1] + 1 && g[0] <= b[1] + 1 && b[2] <= g[3] + 1 && g[2] <= b[3] + 1;
@@ -297,7 +307,11 @@ impl Canvas {
         // page's for a few pictures). Drawn again, it finds its move in `seen`.
         let new: Vec<[i32; 4]> = self.boxes.iter().filter(|(_, age, _)| *age == 0).map(|(b, _, _)| *b).collect();
         let overlaps = |a: &[i32; 4], b: &[i32; 4]| a[0] <= b[1] && b[0] <= a[1] && a[2] <= b[3] && b[2] <= a[3];
-        self.boxes.retain(|(b, age, _)| *age == 0 || !new.iter().any(|n| overlaps(n, b)));
+        // The columns of a backdrop are gone together (text drawn over some of
+        // them while a menu loads would leave the others at one edge).
+        let covered = |b: &[i32; 4]| new.iter().any(|n| overlaps(n, b));
+        let no_columns = self.boxes.iter().any(|(b, age, _)| *age > 0 && column(*b, size.1) && covered(b));
+        self.boxes.retain(|(b, age, _)| *age == 0 || !(covered(b) || no_columns && column(*b, size.1)));
         for (_, age, _) in &mut self.boxes {
             *age += 1;
         }
@@ -338,6 +352,17 @@ fn middle_window(b: [i32; 4], width: i32) -> bool {
     b[1] - b[0] >= 63 && b[3] - b[2] >= 31 && (b[0] + b[1] - (width - 1)).abs() <= CENTRED && b[0] > EDGE && b[1] < width - 1 - EDGE
 }
 
+/// Near both edges: a window across the screen.
+fn spans(b: [i32; 4], width: i32) -> bool {
+    b[0] <= EDGE && b[1] >= width - 1 - EDGE
+}
+
+/// A column of a backdrop: as tall as the screen and at least 32 wide. It
+/// stays in place (Digimon World 2's menus start with five side by side).
+fn column(b: [i32; 4], height: i32) -> bool {
+    b[2] <= 0 && b[3] >= height - 1 && b[1] - b[0] >= 31
+}
+
 /// A letter or an icon: at most 12×16.
 fn small(q: [i32; 4]) -> bool {
     q[1] - q[0] < 12 && q[3] - q[2] < 16
@@ -366,7 +391,7 @@ fn anchor(b: [i32; 4], width: i32, margin: i32) -> (i32, bool) {
 /// one's bounds moves with it; the others by their own edges. A window
 /// across the screen holds only what is drawn after it (on top of it), so
 /// HUD it is drawn over (Digimon World 1's battle command window) keeps its
-/// own place.
+/// own place, and that HUD doesn't hold what is drawn on the window.
 fn anchored_groups(items: &[([i32; 4], u64)], width: i32, margin: i32) -> Vec<([i32; 4], i32, Option<[i32; 2]>)> {
     let groups: Vec<[i32; 4]> = items.iter().map(|(g, _)| *g).collect();
     let first: std::collections::HashMap<[i32; 4], u64> = items.iter().copied().collect();
@@ -375,7 +400,7 @@ fn anchored_groups(items: &[([i32; 4], u64)], width: i32, margin: i32) -> Vec<([
     // A window across the screen (near both edges) only holds what is drawn
     // on top of it; a smaller panel holds its contents whatever the order
     // (Digimon World 2 draws some text before the panel behind it).
-    let spans = |g: &[i32; 4]| g[0] <= EDGE && g[1] >= width - 1 - EDGE;
+    let spans = |g: &[i32; 4]| spans(*g, width);
     order.sort_by_key(|&i| std::cmp::Reverse(size(&groups[i])));
     let mut out: Vec<([i32; 4], i32, Option<[i32; 2]>)> = Vec::with_capacity(groups.len());
     // For each placed group, the index of the group holding it.
@@ -384,11 +409,15 @@ fn anchored_groups(items: &[([i32; 4], u64)], width: i32, margin: i32) -> Vec<([
     let holds = |h: &[i32; 4], g: &[i32; 4]| (h[0] - 2 <= g[0] && g[1] <= h[1] + 2 && h[2] - 2 <= g[2] && g[3] <= h[3] + 2) || on(*g, *h);
     for i in order {
         let g = groups[i];
+        // Drawn on a window across the screen that was drawn over `h`: not
+        // inside `h`, whatever its bounds (the first item's icon in Digimon
+        // World 1's battle item menu, over the command icons).
+        let over = |h: &[i32; 4]| out.iter().any(|(w, _, _)| spans(w) && first[h] < first[w] && first[w] < first[&g] && !spans(h) && holds(w, &g));
         // The smallest group already placed that holds this one.
         let holder = out
             .iter()
             .enumerate()
-            .filter(|(_, (h, _, _))| holds(h, &g) && (!spans(h) || first[h] <= first[&g]))
+            .filter(|(_, (h, _, _))| holds(h, &g) && (!spans(h) || first[h] <= first[&g]) && !over(h))
             .min_by_key(|(_, (h, _, _))| size(h))
             .map(|(j, _)| j);
         let (dx, span) = match holder {
@@ -1114,6 +1143,46 @@ mod tests {
         let g = anchored_groups(&group_boxes(&items, 320), 320, 53);
         let dx = |x: i32| g.iter().find(|(b, _, _)| b[0] == x).unwrap().1;
         assert_eq!((dx(17), dx(16), dx(18), dx(36)), (-53, 0, 0, 0), "{g:?}");
+    }
+
+    #[test]
+    fn an_icon_on_a_window_is_not_held_by_the_hud_under_it() {
+        // Digimon World 1's battle item menu: the first item's icon lies
+        // inside the bounds of the three command icons the window covers.
+        let hud = [[56, 67, 20, 52], [42, 56, 20, 52], [28, 42, 20, 52], [17, 28, 20, 52], [17, 39, 20, 42], [20, 164, 54, 66]];
+        let menu = [[12, 307, 19, 125], [16, 152, 24, 40], [38, 134, 81, 93], [18, 34, 78, 94], [162, 178, 24, 40], [38, 134, 27, 39], [18, 34, 24, 40]];
+        let mut c = canvas_for_tests(Vec::new());
+        let mut seen = Remembered::new();
+        for _ in 0..3 {
+            for b in hud {
+                c.ui_shift(b, false, &seen);
+            }
+            c.regroup(&mut seen);
+        }
+        // From the picture it opens in on.
+        c.drawn.push(([206, 310, 20, 28], 53));
+        c.groups.push(([206, 310, 17, 40], 53, None));
+        for _ in 0..3 {
+            assert!(hud.iter().all(|b| c.ui_shift(*b, false, &seen)[0].unwrap().0 == -53));
+            let moves: Vec<i32> = menu.iter().map(|b| c.ui_shift(*b, false, &seen)[0].unwrap().0).collect();
+            assert!(moves.iter().all(|&d| d == 0), "{moves:?}");
+            c.regroup(&mut seen);
+        }
+    }
+
+    #[test]
+    fn a_backdrop_in_columns_holds_the_menu_on_it() {
+        // Digimon World 2's Status screen, from the picture it opens in on:
+        // the backdrop's columns, then labels near both edges (their panels
+        // are not UI there).
+        let mut c = canvas_for_tests(Vec::new());
+        let mut seen = Remembered::new();
+        for _ in 0..3 {
+            let picture = [[256, 319, 0, 239], [192, 255, 0, 239], [128, 191, 0, 239], [64, 127, 0, 239], [0, 63, 0, 239], [17, 24, 22, 32], [24, 31, 22, 32], [300, 307, 22, 32]];
+            let moves: Vec<i32> = picture.iter().map(|b| c.ui_shift(*b, false, &seen)[0].unwrap().0).collect();
+            assert!(moves.iter().all(|&d| d == 0), "{moves:?}");
+            c.regroup(&mut seen);
+        }
     }
 
     #[test]
