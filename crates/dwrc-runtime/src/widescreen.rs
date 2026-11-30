@@ -689,6 +689,92 @@ fn install_item_sprites(psx: &mut Psx, exe: &PsxExe) -> bool {
     true
 }
 
+/// Digimon World 1's `renderMapOverlays` (dw_decomp; `0x800B43C0` on
+/// SLUS-01032), where it works out how far from the camera it draws a map's
+/// pieces: scenery in front of or behind the characters (the Green Gym's
+/// boulder), up to 188 sprites placed on the map. It skips the ones that end
+/// 40 pixels left of the 4:3 screen or start 40 pixels right of it, so in a
+/// wide picture big ones came in late, in parts. The USA executable puts both
+/// limits on the stack before its loop: `addi v0, s4, -40; sw v0, 72(sp);
+/// addi v0, v1, 360; sw v0, 76(sp)`, then the vertical ones.
+const DW1_MAP_PIECES: [u32; 6] = [0x2282_FFD8, 0xAFA2_0048, 0x2062_0168, 0xAFA2_004C, 0x02A0_1021, 0x22BE_FFC4];
+
+/// The same in the Europe and Japan executables (`0x800B7CC0` on SLES-02914,
+/// `0x800B921C` on SLPS-01797 rev 1), which work the limits out again for
+/// each piece: `addi a0, v0, -40` and the test of its right end, then `addi
+/// v0, v0, 360` and the test of its left end.
+const DW1_MAP_PIECES_EU_JP: [u32; 13] = [
+    0x2044_FFD8, 0x8603_0002, 0x9242_000A, 0x0000_0000, 0x0062_1020, 0x0082_082A, 0x1020_0019, 0x0000_0000, 0x8603_0002, 0x87A2_003C, 0x0000_0000, 0x2042_0168,
+    0x0062_082A,
+];
+
+/// Where Digimon World 1's limits for drawing a map's pieces are when a hook
+/// there can move them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PieceLimits {
+    /// Both on the stack, once a picture (USA): the hook, and the words' offsets off `sp`.
+    Stack { hook: u32, left: u32, right: u32 },
+    /// Each just worked out for one piece (Europe, Japan): `a0` at the first hook, `v0` at the second.
+    Registers { left: u32, right: u32 },
+}
+
+/// Finds Digimon World 1's limits for drawing a map's pieces (see `DW1_MAP_PIECES`).
+fn find_map_pieces(exe: &PsxExe) -> Option<PieceLimits> {
+    let words = code_words(exe);
+    let find = |p: &[u32]| words.windows(p.len()).position(|w| w == p).map(|i| exe.load_addr + 4 * i as u32);
+    if let Some(at) = find(&DW1_MAP_PIECES) {
+        return Some(PieceLimits::Stack { hook: at + 4 * 4, left: 72, right: 76 });
+    }
+    find(&DW1_MAP_PIECES_EU_JP).map(|at| PieceLimits::Registers { left: at + 4, right: at + 4 * 12 })
+}
+
+/// Makes Digimon World 1 draw a map's pieces as far out as the wide picture
+/// shows (see `DW1_MAP_PIECES`): both limits move out by the strip's width
+/// while widescreen is on. The added pieces lie outside the 4:3 screen, so
+/// the GPU draws none of them there; each is one more 40-byte packet (a field
+/// fills about a fifth of the game's 80 KiB for them, and all 188 pieces are
+/// 7.5 KiB).
+fn install_map_pieces(psx: &mut Psx, exe: &PsxExe) -> bool {
+    let Some(limits) = find_map_pieces(exe) else {
+        log::warn!("widescreen: Digimon World 1's map pieces not found; scenery may come in late at the sides");
+        return false;
+    };
+    let margin = |bus: &dwrc_psx::Bus| bus.gpu.widescreen().map_or(0, |(num, den)| dwrc_psx::gpu::widescreen_margin(320, num, den));
+    match limits {
+        PieceLimits::Stack { hook, left, right } => {
+            psx.bus.add_hook(
+                hook,
+                Box::new(move |cpu, bus| {
+                    let (m, sp) = (margin(bus), cpu.regs[29]);
+                    if m > 0 {
+                        let (l, r) = (sp.wrapping_add(left), sp.wrapping_add(right));
+                        bus.poke32(l, bus.peek32(l).wrapping_sub(m));
+                        bus.poke32(r, bus.peek32(r).wrapping_add(m));
+                    }
+                    HookAction::Continue
+                }),
+            );
+        }
+        PieceLimits::Registers { left, right } => {
+            psx.bus.add_hook(
+                left,
+                Box::new(move |cpu, bus| {
+                    cpu.regs[4] = cpu.regs[4].wrapping_sub(margin(bus));
+                    HookAction::Continue
+                }),
+            );
+            psx.bus.add_hook(
+                right,
+                Box::new(move |cpu, bus| {
+                    cpu.regs[2] = cpu.regs[2].wrapping_add(margin(bus));
+                    HookAction::Continue
+                }),
+            );
+        }
+    }
+    true
+}
+
 /// Digimon World 1's `renderDigimon` (dw_decomp; `0x800A11A8` on SLUS-01032),
 /// from where it looks its Digimon up to where it returns if the Digimon's
 /// "on screen" flag is clear, masked like `DW1_SCROLL_LIMITS`.
@@ -927,7 +1013,7 @@ fn install_box_cull(psx: &mut Psx, exe: &PsxExe) -> bool {
 
 /// Installs what widescreen needs in a game's own code: Digimon World 1's
 /// field scroll limits (moving and on entering a map), field tiles, field
-/// items, and the Digimon, doors and chests in the strips. All
+/// items, map pieces, and the Digimon, doors and chests in the strips. All
 /// do nothing while widescreen is off.
 pub fn install_hooks(psx: &mut Psx, game: GameId, exe: &PsxExe) {
     if game == GameId::Dw1 {
@@ -935,6 +1021,7 @@ pub fn install_hooks(psx: &mut Psx, game: GameId, exe: &PsxExe) {
         install_map_entry(psx, exe);
         install_field_tiles(psx, exe);
         install_item_sprites(psx, exe);
+        install_map_pieces(psx, exe);
         install_field_digimon(psx, exe);
         install_box_cull(psx, exe);
     }
@@ -1015,6 +1102,53 @@ mod tests {
         let mut other = us.clone();
         other[2] = 0x8E45_000C;
         assert_eq!(find_item_sprite(&exe_of(&other)), None);
+    }
+
+    /// The limits for drawing a map's pieces, in either shape, and none elsewhere.
+    #[test]
+    fn map_pieces_hooks() {
+        let exe = |p: &[u32]| exe_of(&[&[0; 7], p, &[0; 3]].concat());
+        assert_eq!(find_map_pieces(&exe(&DW1_MAP_PIECES)), Some(PieceLimits::Stack { hook: 0x8001_0000 + 4 * 11, left: 72, right: 76 }));
+        assert_eq!(find_map_pieces(&exe(&DW1_MAP_PIECES_EU_JP)), Some(PieceLimits::Registers { left: 0x8001_0000 + 4 * 8, right: 0x8001_0000 + 4 * 19 }));
+        let mut other = DW1_MAP_PIECES;
+        other[2] = 0x2062_0140;
+        assert_eq!(find_map_pieces(&exe(&other)), None);
+    }
+
+    /// The hooks move the limits out by the strip's width, and leave them
+    /// alone with widescreen off.
+    #[test]
+    fn map_pieces_limits_move_out() {
+        let run = |pieces: &[u32], wide: Option<(u32, u32)>| {
+            let usa = pieces.len() == DW1_MAP_PIECES.len();
+            let mut psx = Psx::new(&vec![0u8; 512 * 1024], dwrc_psx::VideoStandard::Ntsc);
+            let mut words = pieces.to_vec();
+            if !usa {
+                // Past the left limit's test either way, on to the right limit.
+                words[6] = 0;
+            }
+            // Stay there.
+            words.extend([0x1000_FFFF, 0]);
+            for (i, w) in words.iter().enumerate() {
+                psx.bus.poke32(0x8001_0000 + 4 * i as u32, *w);
+            }
+            assert!(install_map_pieces(&mut psx, &exe_of(pieces)));
+            psx.bus.gpu.set_widescreen(wide);
+            let sp = 0x8002_0000;
+            // The camera at 1000 (USA: s4 and v1; else v0 and the stack), the piece and its sprite at s0 and s2.
+            for (r, v) in [(29, sp), (20, 1000), (3, 1000), (2, 1000), (16, sp + 0x100), (18, sp + 0x200)] {
+                psx.cpu.regs[r] = v;
+            }
+            psx.bus.poke16(sp + 60, 1000);
+            psx.cpu.set_pc(0x8001_0000);
+            psx.run_frame();
+            if usa { (psx.bus.peek32(sp + 72) as i32, psx.bus.peek32(sp + 76) as i32) } else { (psx.cpu.regs[4] as i32, psx.cpu.regs[2] as i32) }
+        };
+        for pieces in [&DW1_MAP_PIECES[..], &DW1_MAP_PIECES_EU_JP[..]] {
+            assert_eq!(run(pieces, None), (960, 1360));
+            assert_eq!(run(pieces, Some((4, 3))), (960 - 53, 1360 + 53));
+            assert_eq!(run(pieces, Some((7, 4))), (960 - 120, 1360 + 120));
+        }
     }
 
     /// An executable of `words` at 0x80010000.
