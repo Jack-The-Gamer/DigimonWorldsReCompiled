@@ -137,6 +137,7 @@ pub fn ui_rules(game: GameId) -> Option<UiRules> {
                 (Some(27), 502, 504, 0, true, 0),
             ],
             opaque: vec![],
+            placed: vec![],
             untextured: true,
             flat_polygons: true,
             insets: true,
@@ -145,6 +146,7 @@ pub fn ui_rules(game: GameId) -> Option<UiRules> {
         GameId::Dw2 => Some(UiRules {
             pages: vec![(Some(7), 0, 511, 48, true, 0), (Some(15), 0, 511, 48, true, 0), (Some(12), 248, 248, 0, false, 0), (Some(12), 249, 253, 24, false, 0), (Some(30), 0, 511, 0, true, 0), (None, 255, 255, 240, true, 239), (None, 511, 511, 240, true, 239)],
             opaque: vec![],
+            placed: vec![],
             untextured: false,
             flat_polygons: false,
             insets: false,
@@ -155,12 +157,26 @@ pub fn ui_rules(game: GameId) -> Option<UiRules> {
             // the yellow rings around a stunned Digimon (ETCHI/MAHI.TMD), which touch the HUD up close.
             pages: vec![(Some(30), 491, 499, 0, false, 0), (Some(30), 482, 482, 0, true, 0), (Some(5), 496, 511, 0, true, 0), (Some(31), 496, 498, 0, false, 0), (Some(27), 0, 511, 0, false, 0), (Some(5), 488, 495, 0, true, 8)],
             opaque: vec![(30, 482, 482)],
+            placed: vec![(31, 498, 498, dw1_charge_meters())],
             untextured: true,
             flat_polygons: false,
             insets: false,
             stretch: false,
         }),
     }
+}
+
+/// Where Digimon World 1 draws the meter filled with L1/R1 before a finisher
+/// when it is part of the HUD: at a fixed place in tournaments
+/// (`STD_renderFinisherChargeup`) and Vs battles (`VS_renderTargetCursor`,
+/// one for each player). It is a 46×12 box and up to ten 4×6 segments, whose
+/// palette (page 31, CLUT row 498) draws nothing else. In the other battles the
+/// same pictures float above the partner (`BTL_initializeFinisherChargeup`
+/// projects them there, never left of x 60 or right of 260), where they
+/// would join whatever HUD they touch. The same on every release.
+fn dw1_charge_meters() -> Vec<[i32; 4]> {
+    let meter = |x: i32, y: i32| std::iter::once([x, x + 46, y, y + 12]).chain((0..10).map(move |i| [x + 3 + i * 4, x + 7 + i * 4, y + 3, y + 9]));
+    [(20, 46), (254, 46)].into_iter().flat_map(|(x, y)| meter(x, y)).collect()
 }
 
 /// The backdrops a game tiles behind its screens with only as many tiles as

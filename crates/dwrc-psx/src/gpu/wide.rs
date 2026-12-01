@@ -101,6 +101,11 @@ pub struct UiRules {
     /// Pages and CLUT rows (first, last) where only opaque pieces are UI: a
     /// palette shared with an effect in the scene, drawn semi-transparent.
     pub opaque: Vec<(u8, u16, u16)>,
+    /// Pages and CLUT rows (first, last) where only pieces at exactly one of
+    /// these boxes (x0, x1, y0, y1 of its corners, in the drawing area) are UI:
+    /// a picture a game draws both in its HUD and floating in the scene. The
+    /// floating one is no frame piece of a window either (`Canvas::frame_shift`).
+    pub placed: Vec<(u8, u16, u16, Vec<[i32; 4]>)>,
     /// Untextured shapes (bar fills, panels) are UI, except screen layers.
     pub untextured: bool,
     /// Untextured flat-shaded polygons count among them (Digimon World 1
@@ -224,10 +229,23 @@ impl Canvas {
         // menu opening: the first item's icon lies inside the bounds of the
         // command icons the window covers): then it goes with the window.
         let under = |g: &[i32; 4]| !known && self.drawn.iter().rev().find(|(w, _)| *w != b && is_window(w) && holding(&b, w)).is_some_and(|(w, _)| !holding(w, g));
+        // A group on a window across the screen that this picture hasn't
+        // drawn yet holds a piece drawn before the window only when no other
+        // group does (the MP bar, at a new width, under that menu's lines).
+        let later = |g: &[i32; 4]| {
+            let on_window = |w: &[i32; 4]| spans(*w, self.width()) && !spans(*g, self.width()) && holding(g, w);
+            self.groups.iter().any(|(w, _, _)| on_window(w)) && !self.drawn.iter().any(|(w, _)| on_window(w))
+        };
+        let holder = || {
+            let mut all = self.groups.iter().filter(|(g, _, _)| holding(&b, g));
+            let inner = all.next()?;
+            let other = if inner.2.is_none() && later(&inner.0) { all.find(|(g, _, _)| !spans(*g, self.width()) && !later(g)) } else { None };
+            Some(other.unwrap_or(inner))
+        };
         let (dx, split) = column(b, self.y2 - self.y1 + 1)
             .then_some((0, None))
             .or_else(|| self.homes.get(&b).copied())
-            .or_else(|| self.groups.iter().find(|(g, _, _)| holding(&b, g)).filter(|(g, _, s)| s.is_some() || !under(g)).map(|(_, dx, s)| (*dx, *s)))
+            .or_else(|| holder().filter(|(g, _, s)| s.is_some() || !under(g)).map(|(_, dx, s)| (*dx, *s)))
             // A piece no group holds yet on a window drawn before it in this
             // picture (a window just opened: its contents go with it, not by
             // their own place; Digimon World 1's item list beside the left edge).
@@ -426,12 +444,17 @@ fn anchored_groups(items: &[([i32; 4], u64)], width: i32, margin: i32) -> Vec<([
         // inside `h`, whatever its bounds (the first item's icon in Digimon
         // World 1's battle item menu, over the command icons).
         let over = |h: &[i32; 4]| out.iter().any(|(w, _, _)| spans(w) && first[h] < first[w] && first[w] < first[&g] && !spans(h) && holds(w, &g));
+        // Under a window across the screen that `h` is drawn on: held by `h`
+        // only when nothing else holds it (Digimon World 1's MP bar lies in
+        // its frame and, with the battle item menu open, within a line of it,
+        // which is the smaller one while the HUD's group has finisher letters).
+        let under = |h: &[i32; 4]| out.iter().any(|(w, _, _)| spans(w) && first[&g] < first[w] && first[w] < first[h] && !spans(h) && holds(w, h));
         // The smallest group already placed that holds this one.
         let holder = out
             .iter()
             .enumerate()
             .filter(|(_, (h, _, _))| holds(h, &g) && (!spans(h) || first[h] <= first[&g]) && !over(h))
-            .min_by_key(|(_, (h, _, _))| size(h))
+            .min_by_key(|(_, (h, _, _))| (under(h), size(h)))
             .map(|(j, _)| j);
         let (dx, span) = match holder {
             Some(j) => (out[j].1, out[j].2),
@@ -806,7 +829,10 @@ impl Gpu {
     }
 
     /// Whether a primitive is part of the game's UI (Widescreen UI on).
-    pub(super) fn is_ui(&self, textured: bool, shaded: bool, polygon: bool, semi: bool, layer: bool, clut: u32, size: (i32, i32)) -> bool {
+    pub(super) fn is_ui(&self, textured: bool, shaded: bool, polygon: bool, semi: bool, layer: bool, clut: u32, size: (i32, i32), floats: bool) -> bool {
+        if floats {
+            return false;
+        }
         match self.wide.as_ref().and_then(|w| w.ui.as_ref()) {
             None => false,
             Some(_) if layer => false,
@@ -820,6 +846,15 @@ impl Gpu {
             }
             Some(r) => r.untextured && !layer && (r.flat_polygons || shaded || !polygon),
         }
+    }
+
+    /// Whether a textured primitive with these bounds (VRAM coordinates) has a
+    /// texture that is UI in some places only, and is elsewhere (`UiRules::placed`).
+    pub(super) fn floats(&self, clut: u32, xmin: i32, xmax: i32, ymin: i32, ymax: i32) -> bool {
+        let Some(r) = self.wide.as_ref().and_then(|w| w.ui.as_ref()) else { return false };
+        let (page, row) = ((self.texpage & 0x1F) as u8, ((clut >> 6) & 0x1FF) as u16);
+        let b = [xmin - self.draw_x1, xmax - self.draw_x1, ymin - self.draw_y1, ymax - self.draw_y1];
+        r.placed.iter().any(|(p, first, last, at)| *p == page && (*first..=*last).contains(&row) && !at.contains(&b))
     }
 
     /// Starts the second pass of a primitive spanning `xmin..=xmax`,
@@ -1222,6 +1257,38 @@ mod tests {
     }
 
     #[test]
+    fn the_mp_bar_stays_in_its_frame_under_a_menu_line() {
+        // Digimon World 1's battle item menu (traced): the MP bar's fill lies
+        // inside its frame and, drawn over both, the line "MP Floppy". It joins
+        // neither, and the line is smaller than the HUD (with its finisher letters).
+        let hud = [[221, 225, 41, 56], [215, 221, 41, 56], [206, 310, 32, 40], [209, 220, 30, 41], [224, 250, 35, 37], [300, 307, 29, 40], [293, 300, 29, 40], [286, 293, 29, 40], [206, 310, 20, 28], [209, 220, 18, 29], [224, 264, 23, 25], [300, 307, 17, 28], [293, 300, 17, 28], [286, 293, 17, 28], [279, 286, 17, 28], [56, 67, 20, 52], [42, 56, 20, 52], [28, 42, 20, 52], [17, 28, 20, 52], [20, 36, 23, 39], [34, 50, 33, 49], [48, 64, 23, 39], [17, 39, 20, 42], [21, 165, 55, 67], [20, 164, 54, 66]];
+        let menu = [[12, 307, 19, 125], [16, 152, 24, 40], [182, 278, 63, 75], [181, 277, 62, 74], [162, 178, 60, 76], [38, 134, 63, 75], [37, 133, 62, 74], [18, 34, 60, 76], [182, 278, 45, 57], [181, 277, 44, 56], [162, 178, 42, 58], [38, 134, 45, 57], [37, 133, 44, 56], [18, 34, 42, 58], [182, 278, 27, 39], [181, 277, 26, 38], [162, 178, 24, 40], [38, 134, 27, 39], [37, 133, 26, 38], [18, 34, 24, 40], [12, 307, 200, 224], [35, 287, 206, 218], [34, 286, 205, 217]];
+        // From the HUD on, opening the menu, and from the first picture on (a
+        // save state made in the menu).
+        for before in [3, 0] {
+            let mut c = canvas_for_tests(Vec::new());
+            let mut seen = Remembered::new();
+            for _ in 0..before {
+                for b in hud {
+                    c.ui_shift(b, false, &seen);
+                }
+                c.regroup(&mut seen);
+            }
+            for n in 0..12 {
+                // MP goes up with the menu open: a fill of a width not drawn before.
+                let hud = hud.map(|b| if b == [224, 250, 35, 37] && n > 6 { [224, 244 + n, 35, 37] } else { b });
+                let moves: Vec<([i32; 4], i32)> = hud.iter().map(|b| (*b, c.ui_shift(*b, false, &seen)[0].unwrap().0)).collect();
+                let all: Vec<i32> = menu.iter().map(|b| c.ui_shift(*b, false, &seen)[0].unwrap().0).collect();
+                if before > 0 || n > 1 {
+                    assert!(moves.iter().all(|&(b, d)| d == if b[0] > 190 { 53 } else { -53 }), "{before} {n} {moves:?}");
+                    assert!(all.iter().all(|&d| d == 0), "{before} {n} {all:?}");
+                }
+                c.regroup(&mut seen);
+            }
+        }
+    }
+
+    #[test]
     fn a_semi_transparent_effect_on_a_ui_palette_is_not_ui() {
         // Digimon World 1: the "PUSH" sign and a stunned Digimon's rings
         // share page 30's CLUT row 482; only the rings are semi-transparent.
@@ -1230,8 +1297,26 @@ mod tests {
         gpu.set_widescreen_ui(Some(UiRules { pages: vec![(Some(30), 482, 482, 0, true, 0)], opaque: vec![(30, 482, 482)], ..Default::default() }));
         gpu.texpage = 30;
         let clut = 0x7890;
-        assert!(gpu.is_ui(true, false, true, false, false, clut, (37, 9)));
-        assert!(!gpu.is_ui(true, false, true, true, false, clut, (32, 21)));
+        assert!(gpu.is_ui(true, false, true, false, false, clut, (37, 9), false));
+        assert!(!gpu.is_ui(true, false, true, true, false, clut, (32, 21), false));
+    }
+
+    #[test]
+    fn a_picture_that_is_ui_in_one_place_only() {
+        // Digimon World 1's finisher charge-up meter: in the HUD in
+        // tournaments, over the partner (traced boxes) in other battles, where
+        // it must not join the HUD it touches.
+        let mut gpu = Gpu::new(crate::VideoStandard::Ntsc);
+        gpu.set_widescreen(Some((4, 3)));
+        gpu.set_widescreen_ui(Some(UiRules { pages: vec![(Some(31), 496, 498, 0, false, 0)], placed: vec![(31, 498, 498, vec![[20, 66, 46, 58], [23, 27, 49, 55]])], ..Default::default() }));
+        gpu.texpage = 31;
+        // The second buffer of the two.
+        (gpu.draw_x1, gpu.draw_x2, gpu.draw_y1, gpu.draw_y2) = (0, 319, 240, 479);
+        let ui = |clut, b: [i32; 4]| gpu.is_ui(true, false, true, false, false, clut, (b[1] - b[0] + 1, b[3] - b[2] + 1), gpu.floats(clut, b[0], b[1], b[2], b[3]));
+        assert!(ui(0x7c91, [20, 66, 286, 298]) && ui(0x7c91, [23, 27, 289, 295]));
+        assert!(!ui(0x7c91, [213, 259, 260, 272]) && !ui(0x7c91, [216, 220, 263, 269]));
+        // The command icons on the rows beside it are UI anywhere.
+        assert!(ui(0x7c51, [213, 259, 260, 272]));
     }
 
     #[test]
