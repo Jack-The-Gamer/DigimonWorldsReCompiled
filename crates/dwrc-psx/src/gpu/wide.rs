@@ -98,6 +98,9 @@ pub struct UiRules {
     /// the lower half of VRAM. Last, the smallest piece: pieces no bigger
     /// than this both ways don't count (0: any; a window's corners).
     pub pages: Vec<(Option<u8>, u16, u16, u16, bool, u16)>,
+    /// Pages and CLUT rows (first, last) where only opaque pieces are UI: a
+    /// palette shared with an effect in the scene, drawn semi-transparent.
+    pub opaque: Vec<(u8, u16, u16)>,
     /// Untextured shapes (bar fills, panels) are UI, except screen layers.
     pub untextured: bool,
     /// Untextured flat-shaded polygons count among them (Digimon World 1
@@ -136,6 +139,8 @@ pub(super) struct Canvas {
     /// stretched group it belongs to splits, if any (the first column of
     /// its right half: a piece starting there or later goes right).
     groups: Vec<([i32; 4], i32, Option<i32>)>,
+    /// The pieces the groups were made from, with their own group's move and split.
+    homes: std::collections::HashMap<[i32; 4], (i32, Option<i32>)>,
     /// UI pieces drawn since the groups were last made, and how far each moved.
     drawn: Vec<([i32; 4], i32)>,
     /// Primitives drawn here since the last UI piece.
@@ -207,7 +212,10 @@ impl Canvas {
                 false
             }
         };
-        // The innermost group holding the whole piece (its own group does).
+        // A piece goes with its own group; one not drawn before with the
+        // innermost group holding the whole piece. (By bounds alone, Digimon
+        // World 1's MP bar went with the line of text on the battle item
+        // menu's window that happens to lie over it.)
         let m = self.margin;
         let holding = |p: &[i32; 4], g: &[i32; 4]| p[0] >= g[0] && p[1] <= g[1] && p[2] >= g[2] && p[3] <= g[3];
         let is_window = |g: &[i32; 4]| g[1] - g[0] >= 15 && g[3] - g[2] >= 15;
@@ -218,6 +226,7 @@ impl Canvas {
         let under = |g: &[i32; 4]| !known && self.drawn.iter().rev().find(|(w, _)| *w != b && is_window(w) && holding(&b, w)).is_some_and(|(w, _)| !holding(w, g));
         let (dx, split) = column(b, self.y2 - self.y1 + 1)
             .then_some((0, None))
+            .or_else(|| self.homes.get(&b).copied())
             .or_else(|| self.groups.iter().find(|(g, _, _)| holding(&b, g)).filter(|(g, _, s)| s.is_some() || !under(g)).map(|(_, dx, s)| (*dx, *s)))
             // A piece no group holds yet on a window drawn before it in this
             // picture (a window just opened: its contents go with it, not by
@@ -296,7 +305,8 @@ impl Canvas {
         let size = (self.width(), self.y2 - self.y1 + 1);
         for (b, age, _) in &self.boxes {
             if *age == 0 {
-                if let Some((_, dx, None)) = self.groups.iter().find(|(g, _, _)| b[0] >= g[0] && b[1] <= g[1] && b[2] >= g[2] && b[3] <= g[3]) {
+                let holder = || self.groups.iter().find(|(g, _, _)| b[0] >= g[0] && b[1] <= g[1] && b[2] >= g[2] && b[3] <= g[3]).map(|&(_, dx, s)| (dx, s));
+                if let Some((dx, None)) = self.homes.get(b).copied().or_else(holder) {
                     seen.insert((size.0, size.1, *b), dx.signum() as i8);
                 }
             }
@@ -317,7 +327,8 @@ impl Canvas {
         }
         self.boxes.retain(|(_, age, _)| *age <= WINDOW);
         let boxes: Vec<([i32; 4], u64)> = self.boxes.iter().map(|(b, _, s)| (*b, *s)).collect();
-        let groups = anchored_groups(&group_boxes(&boxes, self.width()), self.width(), self.margin);
+        let (made, of) = group_members(&boxes, self.width());
+        let groups = anchored_groups(&made, self.width(), self.margin);
         // A stretched group splits at the first of its pieces that starts at
         // or after its middle, so the gap between its halves is exactly the
         // width the in-place copy fills.
@@ -334,6 +345,8 @@ impl Canvas {
         };
         let ok = self.stretch;
         self.groups = groups.iter().map(|&(g, dx, span)| (g, dx, span.filter(|_| ok).map(split))).collect();
+        let homes = boxes.iter().zip(of).filter_map(|((b, _), k)| self.groups.iter().find(|(g, _, _)| *g == made[k].0).map(|&(_, dx, s)| (*b, (dx, s))));
+        self.homes = homes.collect();
     }
 }
 
@@ -492,7 +505,13 @@ fn anchored_groups(items: &[([i32; 4], u64)], width: i32, margin: i32) -> Vec<([
 /// Bounds of the groups of boxes that belong together (box, drawing order;
 /// x0, x1, y0, y1 inclusive): touching, and drawn close together or
 /// overlapping by no more than a sliver.
+#[cfg(test)]
 fn group_boxes(items: &[([i32; 4], u64)], width: i32) -> Vec<([i32; 4], u64)> {
+    group_members(items, width).0
+}
+
+/// The groups (see `group_boxes`), and for each box which one it is in.
+fn group_members(items: &[([i32; 4], u64)], width: i32) -> (Vec<([i32; 4], u64)>, Vec<usize>) {
     let boxes: Vec<[i32; 4]> = items.iter().map(|(b, _)| *b).collect();
     let n = boxes.len();
     // Boxes that can hold others (windows, panels), for `covered` below.
@@ -543,17 +562,23 @@ fn group_boxes(items: &[([i32; 4], u64)], width: i32) -> Vec<([i32; 4], u64)> {
         }
     }
     let mut out: Vec<(usize, [i32; 4], u64)> = Vec::new();
+    let mut of = Vec::with_capacity(n);
     for (i, b) in boxes.iter().enumerate() {
         let r = root(&mut parent, i);
-        match out.iter_mut().find(|(k, _, _)| *k == r) {
-            Some((_, g, f)) => {
+        match out.iter().position(|(k, _, _)| *k == r) {
+            Some(k) => {
+                of.push(k);
+                let (_, g, f) = &mut out[k];
                 *g = [g[0].min(b[0]), g[1].max(b[1]), g[2].min(b[2]), g[3].max(b[3])];
                 *f = (*f).min(items[i].1);
             }
-            None => out.push((r, *b, items[i].1)),
+            None => {
+                of.push(out.len());
+                out.push((r, *b, items[i].1));
+            }
         }
     }
-    out.into_iter().map(|(_, g, f)| (g, f)).collect()
+    (out.into_iter().map(|(_, g, f)| (g, f)).collect(), of)
 }
 
 /// Where the second pass of a primitive goes.
@@ -781,12 +806,15 @@ impl Gpu {
     }
 
     /// Whether a primitive is part of the game's UI (Widescreen UI on).
-    pub(super) fn is_ui(&self, textured: bool, shaded: bool, polygon: bool, layer: bool, clut: u32, size: (i32, i32)) -> bool {
+    pub(super) fn is_ui(&self, textured: bool, shaded: bool, polygon: bool, semi: bool, layer: bool, clut: u32, size: (i32, i32)) -> bool {
         match self.wide.as_ref().and_then(|w| w.ui.as_ref()) {
             None => false,
             Some(_) if layer => false,
             Some(r) if textured => {
                 let (page, row) = ((self.texpage & 0x1F) as u8, ((clut >> 6) & 0x1FF) as u16);
+                if semi && r.opaque.iter().any(|&(p, a, b)| p == page && row >= a && row <= b) {
+                    return false;
+                }
                 let fits = |m: u16| m == 0 || (size.0 <= m as i32 && size.1 <= m as i32);
                 r.pages.iter().any(|&(p, a, b, m, flat, min)| p.is_none_or(|p| p == page) && row >= a && row <= b && fits(m) && !(flat && shaded) && (size.0 > min as i32 || size.1 > min as i32))
             }
@@ -850,6 +878,7 @@ impl Gpu {
                     boxes: Vec::new(),
                     seq: 0,
                     groups: Vec::new(),
+                    homes: Default::default(),
                     drawn: Vec::new(),
                     since_ui: 0,
                 };
@@ -1171,6 +1200,41 @@ mod tests {
     }
 
     #[test]
+    fn a_bar_under_a_windows_text_stays_with_its_panel() {
+        // Digimon World 1's battle item menu: the MP bar's fill lies inside
+        // the line of text "sm.recovery" on the window drawn over the HUD.
+        let hud = [[206, 310, 32, 40], [209, 220, 30, 41], [224, 253, 35, 37], [300, 307, 29, 40], [293, 300, 29, 40], [206, 310, 20, 28], [209, 220, 18, 29], [224, 241, 23, 25]];
+        let menu = [[12, 307, 19, 125], [16, 152, 24, 40], [182, 278, 27, 39], [181, 277, 26, 38], [162, 178, 24, 40]];
+        let mut c = canvas_for_tests(Vec::new());
+        let mut seen = Remembered::new();
+        for _ in 0..3 {
+            for b in hud {
+                c.ui_shift(b, false, &seen);
+            }
+            c.regroup(&mut seen);
+        }
+        for _ in 0..3 {
+            let moves: Vec<i32> = hud.iter().map(|b| c.ui_shift(*b, false, &seen)[0].unwrap().0).collect();
+            assert!(moves.iter().all(|&d| d == 53), "{moves:?}");
+            assert!(menu.iter().all(|b| c.ui_shift(*b, false, &seen)[0].unwrap().0 == 0));
+            c.regroup(&mut seen);
+        }
+    }
+
+    #[test]
+    fn a_semi_transparent_effect_on_a_ui_palette_is_not_ui() {
+        // Digimon World 1: the "PUSH" sign and a stunned Digimon's rings
+        // share page 30's CLUT row 482; only the rings are semi-transparent.
+        let mut gpu = Gpu::new(crate::VideoStandard::Ntsc);
+        gpu.set_widescreen(Some((4, 3)));
+        gpu.set_widescreen_ui(Some(UiRules { pages: vec![(Some(30), 482, 482, 0, true, 0)], opaque: vec![(30, 482, 482)], ..Default::default() }));
+        gpu.texpage = 30;
+        let clut = 0x7890;
+        assert!(gpu.is_ui(true, false, true, false, false, clut, (37, 9)));
+        assert!(!gpu.is_ui(true, false, true, true, false, clut, (32, 21)));
+    }
+
+    #[test]
     fn a_backdrop_in_columns_holds_the_menu_on_it() {
         // Digimon World 2's Status screen, from the picture it opens in on:
         // the backdrop's columns, then labels near both edges (their panels
@@ -1212,7 +1276,7 @@ mod tests {
     }
 
     fn canvas_for_tests(groups: Vec<([i32; 4], i32, Option<i32>)>) -> Canvas {
-        Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups, drawn: Vec::new(), since_ui: 0 }
+        Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups, homes: Default::default(), drawn: Vec::new(), since_ui: 0 }
     }
 
     #[test]
@@ -1359,7 +1423,7 @@ mod tests {
 
     #[test]
     fn a_window_frame_goes_with_its_fill() {
-        let mut c = Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups: Vec::new(), drawn: Vec::new(), since_ui: 0 };
+        let mut c = Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups: Vec::new(), homes: Default::default(), drawn: Vec::new(), since_ui: 0 };
         // The fill moved left, then its border (a line just outside it) and a corner.
         c.drawn.push(([19, 159, 183, 221], -53));
         c.since_ui = 1;
@@ -1382,7 +1446,7 @@ mod tests {
 
     #[test]
     fn pieces_drawn_over_are_forgotten() {
-        let mut c = Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups: Vec::new(), drawn: Vec::new(), since_ui: 0 };
+        let mut c = Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups: Vec::new(), homes: Default::default(), drawn: Vec::new(), since_ui: 0 };
         let mut seen = Remembered::new();
         // A menu page: a window across the screen, a line of text in it near the left.
         c.ui_shift([14, 305, 34, 220], false, &seen);
@@ -1401,7 +1465,7 @@ mod tests {
         // Digimon World 1's chart detail page: the menu window, its tabs on
         // top of it near the left edge, a panel near the left edge in it, a
         // frame in the panel, then the detail box with the window's bounds.
-        let mut c = Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups: Vec::new(), drawn: Vec::new(), since_ui: 0 };
+        let mut c = Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups: Vec::new(), homes: Default::default(), drawn: Vec::new(), since_ui: 0 };
         let mut seen = Remembered::new();
         let picture = [[14, 305, 34, 220], [15, 266, 16, 32], [16, 39, 36, 215], [19, 36, 39, 56], [14, 305, 34, 220], [28, 105, 43, 212]];
         let mut moves = Vec::new();

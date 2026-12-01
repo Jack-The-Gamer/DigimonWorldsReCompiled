@@ -411,6 +411,28 @@ impl ModRuntime {
         }
     }
 
+    /// Whether a switched-on mod looks at loaded save states (`dwrc.on_state`).
+    pub fn checks_states(&self) -> bool {
+        self.scripts.iter().any(|s| s.checks_states())
+    }
+
+    /// A save state was loaded: the first mod's message that refuses it.
+    pub fn on_state(&mut self, psx: &mut dwrc_psx::Psx) -> Option<String> {
+        let frame = psx.frame_count;
+        for s in &mut self.scripts {
+            match s.on_state(&mut psx.cpu, &mut psx.bus, frame) {
+                Ok(Some(m)) => return Some(m),
+                Ok(None) => {}
+                Err(e) => {
+                    let msg = format!("[{}] on_state: {e}", s.mod_id());
+                    log::warn!("{msg}");
+                    self.log.push(msg);
+                }
+            }
+        }
+        None
+    }
+
     /// Save state requests from the scripts since the last call (mod id,
     /// request), in load order.
     pub fn take_state_requests(&mut self) -> Vec<(String, script::StateRequest)> {

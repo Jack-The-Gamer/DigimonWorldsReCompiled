@@ -229,7 +229,7 @@ impl Gpu {
             && (!prim.textured || self.flat_texture(&verts, &prim));
         // A sprite the game draws in its scene with a UI texture (see `add_wide_scene`) stays out of the UI.
         let scene = self.take_wide_scene();
-        let ui = !scene && self.is_ui(textured, shaded, true, layer, clut, (xmax - xmin + 1, ymax - ymin + 1));
+        let ui = !scene && self.is_ui(textured, shaded, true, semi, layer, clut, (xmax - xmin + 1, ymax - ymin + 1));
         let drawn = verts;
         // Frame pieces: small unshaded ones (a window's corners), or untextured flat ones (a scroll bar's fill).
         let frame = !shaded && (!textured || (xmax - xmin <= super::wide::FRAME_PIECE && ymax - ymin <= super::wide::FRAME_PIECE));
@@ -602,7 +602,7 @@ impl Gpu {
         // An untextured rectangle across the whole area is a screen layer (a
         // backdrop, a fade): it goes across the strips too.
         let layer = !textured && x0 <= self.draw_x1 && x0 + w - 1 >= self.draw_x2;
-        let ui = self.is_ui(textured, false, false, layer, clut, (w, h));
+        let ui = self.is_ui(textured, false, false, semi, layer, clut, (w, h));
         if w <= 0 {
             return;
         }

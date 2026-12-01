@@ -542,7 +542,7 @@ fn serve(psx: &mut Psx, mods: &mut dwrc_mods::ModRuntime, script: &[(u64, Button
                 Ok(format!("widescreen {}{}", w.label(), if ui { " with Widescreen UI" } else { "" }))
             }
             ["loadstate", n] => {
-                states.load(psx, num(n)?)?;
+                dwrc_runtime::savestate::load_checked(states, psx, mods, num(n)?)?;
                 if let Some(m) = mouse.borrow_mut().as_mut() {
                     m.reset();
                 }

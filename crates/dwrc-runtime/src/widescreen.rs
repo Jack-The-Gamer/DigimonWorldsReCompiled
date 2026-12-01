@@ -136,6 +136,7 @@ pub fn ui_rules(game: GameId) -> Option<UiRules> {
                 (Some(26), 502, 504, 0, true, 0),
                 (Some(27), 502, 504, 0, true, 0),
             ],
+            opaque: vec![],
             untextured: true,
             flat_polygons: true,
             insets: true,
@@ -143,14 +144,17 @@ pub fn ui_rules(game: GameId) -> Option<UiRules> {
         }),
         GameId::Dw2 => Some(UiRules {
             pages: vec![(Some(7), 0, 511, 48, true, 0), (Some(15), 0, 511, 48, true, 0), (Some(12), 248, 248, 0, false, 0), (Some(12), 249, 253, 24, false, 0), (Some(30), 0, 511, 0, true, 0), (None, 255, 255, 240, true, 239), (None, 511, 511, 240, true, 239)],
+            opaque: vec![],
             untextured: false,
             flat_polygons: false,
             insets: false,
             stretch: false,
         }),
         GameId::Dw1 => Some(UiRules {
-            // Page 30 row 482 is the battle's "PUSH" sign alone (field, tournament and Vs battles).
+            // Page 30 row 482 is the battle's "PUSH" sign (field, tournament and Vs battles) and, semi-transparent,
+            // the yellow rings around a stunned Digimon (ETCHI/MAHI.TMD), which touch the HUD up close.
             pages: vec![(Some(30), 491, 499, 0, false, 0), (Some(30), 482, 482, 0, true, 0), (Some(5), 496, 511, 0, true, 0), (Some(31), 496, 498, 0, false, 0), (Some(27), 0, 511, 0, false, 0), (Some(5), 488, 495, 0, true, 8)],
+            opaque: vec![(30, 482, 482)],
             untextured: true,
             flat_polygons: false,
             insets: false,

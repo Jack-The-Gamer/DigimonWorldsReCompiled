@@ -107,6 +107,22 @@ fn parse(data: &[u8]) -> Option<(Header, &[u8])> {
     Some((header, &rest[4 + n..]))
 }
 
+/// Loads `slot` unless a mod refuses it (`dwrc.on_state`: a state made with
+/// another version of the mod, whose code and data lie elsewhere); then
+/// everything is as before and the mod's message is the error.
+pub fn load_checked(store: &StateStore, psx: &mut Psx, mods: &mut ModRuntime, slot: u32) -> Result<()> {
+    let before = mods.checks_states().then(|| (psx.save_state(), psx.fast_boot_pending()));
+    store.load(psx, slot)?;
+    if let Some((state, booting)) = before {
+        if let Some(why) = mods.on_state(psx) {
+            psx.load_state(&state).map_err(|e| anyhow!("slot {slot}: {e}"))?;
+            psx.set_fast_boot_pending(booting);
+            bail!("{why}");
+        }
+    }
+    Ok(())
+}
+
 /// Carries out the scripts' save state requests (between frames) and
 /// returns messages for the screen. `loaded` is set when a state was loaded.
 pub fn handle_requests(store: &StateStore, psx: &mut Psx, mods: &mut ModRuntime, loaded: &mut bool) -> Vec<String> {
@@ -114,7 +130,7 @@ pub fn handle_requests(store: &StateStore, psx: &mut Psx, mods: &mut ModRuntime,
     for (id, req) in mods.take_state_requests() {
         let r = match req {
             StateRequest::Save(slot) => store.save(psx, slot).map(|_| format!("Saved state {slot}")),
-            StateRequest::Load(slot) => store.load(psx, slot).map(|_| {
+            StateRequest::Load(slot) => load_checked(store, psx, mods, slot).map(|_| {
                 *loaded = true;
                 format!("Loaded state {slot}")
             }),

@@ -81,6 +81,8 @@ struct HostState {
     input_cbs: Vec<RegistryKey>,
     frame_cbs: Vec<RegistryKey>,
     key_cbs: Vec<RegistryKey>,
+    /// Checks of a loaded save state (`dwrc.on_state`).
+    state_cbs: Vec<RegistryKey>,
     /// `dwrc.on_save` callbacks.
     save_cbs: Vec<RegistryKey>,
     /// RAM ranges kept with each save (`dwrc.save_ram`).
@@ -107,6 +109,7 @@ impl HostState {
             input_cbs: Vec::new(),
             frame_cbs: Vec::new(),
             key_cbs: Vec::new(),
+            state_cbs: Vec::new(),
             save_cbs: Vec::new(),
             save_ram: Vec::new(),
             audio: Default::default(),
@@ -682,6 +685,17 @@ impl ScriptHost {
                 .map_err(le)?,
             )
             .map_err(le)?;
+            let st = state.clone();
+            api.set(
+                "on_state",
+                lua.create_function(move |lua, f: Function| {
+                    let key = lua.create_registry_value(f)?;
+                    st.lock().unwrap().state_cbs.push(key);
+                    Ok(())
+                })
+                .map_err(le)?,
+            )
+            .map_err(le)?;
             for (name, save) in [("save_state", true), ("load_state", false)] {
                 let st = state.clone();
                 api.set(
@@ -988,6 +1002,40 @@ impl ScriptHost {
         Ok(())
     }
 
+    /// Whether this mod wants to see the save states that are loaded.
+    pub fn checks_states(&self) -> bool {
+        !self.state.lock().unwrap().state_cbs.is_empty()
+    }
+
+    /// A save state was loaded: the scripts' checks (`dwrc.on_state`). The
+    /// message of the first one that refuses the state, if any.
+    pub fn on_state(&mut self, cpu: &mut Cpu, bus: &mut Bus, frame: u64) -> Result<Option<String>> {
+        let lua = &self.lua;
+        let le = |e: mlua::Error| anyhow!("{e}");
+        let fns = {
+            let st = self.state.lock().unwrap();
+            st.state_cbs.iter().map(|k| lua.registry_value::<Function>(k)).collect::<mlua::Result<Vec<_>>>().map_err(le)?
+        };
+        let mut refused = None;
+        if !fns.is_empty() {
+            lua.scope(|scope| {
+                let ctx = scope.create_userdata(Ctx { cpu, bus: &mut *bus, frame })?;
+                for f in &fns {
+                    if let Value::String(m) = f.call::<Value>(&ctx)? {
+                        refused = Some(m.to_string_lossy().to_string());
+                        break;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(le)?;
+        }
+        if self.state.lock().unwrap().exec_hooks.len() > self.installed.len() {
+            self.install_hooks(bus);
+        }
+        Ok(refused)
+    }
+
     /// What this mod keeps with a save now: `dwrc.save_data` and its
     /// `dwrc.save_ram` ranges (`None`: it keeps nothing).
     pub fn per_save_data(&self, bus: &Bus) -> Option<crate::savedata::ModSaveData> {
@@ -1024,17 +1072,27 @@ impl ScriptHost {
                 _ => Value::Table(lua.create_table().map_err(le)?),
             };
             api.set("save_data", t).map_err(le)?;
-            for (addr, packed) in data.map(|d| &d.ram[..]).unwrap_or(&[]) {
-                let room = (bus.ram.len() as u64).saturating_sub((addr & 0x1FFF_FFFF) as u64).min(MAX_SAVE_RAM as u64) as usize;
-                match crate::savedata::ModSaveData::unpack(packed, room) {
-                    Some(bytes) => {
-                        for (k, b) in bytes.iter().enumerate() {
-                            bus.poke8(addr.wrapping_add(k as u32), *b);
-                        }
-                        bus.note_code_write(*addr, bytes.len() as u32);
-                    }
-                    None => log::warn!("[{}] side file RAM at {addr:#010x} does not fit this console", self.id),
+            let ranges = self.state.lock().unwrap().save_ram.clone();
+            for (i, (addr, packed)) in data.map(|d| &d.ram[..]).unwrap_or(&[]).iter().enumerate() {
+                let Some(bytes) = crate::savedata::ModSaveData::unpack(packed, MAX_SAVE_RAM as usize) else {
+                    log::warn!("[{}] side file RAM at {addr:#010x} is damaged", self.id);
+                    continue;
+                };
+                // The data goes where the mod keeps it now (an update may have
+                // moved it), never to an address the mod no longer asks for:
+                // the game or the mod has something else there.
+                let Some(at) = save_ram_place(&ranges, i, *addr, bytes.len() as u32) else {
+                    log::warn!("[{}] side file RAM at {addr:#010x} is not kept any more", self.id);
+                    continue;
+                };
+                if (at & 0x1FFF_FFFF) as u64 + bytes.len() as u64 > bus.ram.len() as u64 {
+                    log::warn!("[{}] side file RAM at {at:#010x} does not fit this console", self.id);
+                    continue;
                 }
+                for (k, b) in bytes.iter().enumerate() {
+                    bus.poke8(at.wrapping_add(k as u32), *b);
+                }
+                bus.note_code_write(at, bytes.len() as u32);
             }
         }
         let fns = {
@@ -1121,8 +1179,28 @@ impl ScriptHost {
     }
 }
 
+/// Where a side file's RAM range number `i` (of `len` bytes, kept at `addr`)
+/// goes in a mod's `dwrc.save_ram` ranges: the range asked for in the same
+/// place when it is as long, else the very same range, else nowhere.
+fn save_ram_place(ranges: &[(u32, u32)], i: usize, addr: u32, len: u32) -> Option<u32> {
+    ranges.get(i).filter(|r| r.1 == len).or_else(|| ranges.iter().find(|r| **r == (addr, len))).map(|r| r.0)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn side_file_ram_follows_the_mod() {
+        let now = [(0x801B_9E88, 80), (0x8011_D068, 128)];
+        // Moved by an update (DW1 Expanded Roster 0.28 to 0.29).
+        assert_eq!(save_ram_place(&now, 0, 0x801F_BF78, 80), Some(0x801B_9E88));
+        assert_eq!(save_ram_place(&now, 1, 0x8011_D068, 128), Some(0x8011_D068));
+        // Another order, the same place; a range of another size.
+        assert_eq!(save_ram_place(&now, 0, 0x8011_D068, 128), Some(0x8011_D068));
+        assert_eq!(save_ram_place(&now, 0, 0x801F_BF78, 64), None);
+        assert_eq!(save_ram_place(&now, 2, 0x801F_BF78, 80), None);
+        assert_eq!(save_ram_place(&[], 0, 0x801F_BF78, 80), None);
+    }
+
     use super::*;
 
     #[test]

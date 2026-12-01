@@ -49,6 +49,22 @@
 //! compares with zero. The message's code, its text and the check are each written while their shipped bytes are in RAM, so after
 //! every load of the battle overlay.
 //!
+//! **Pieces of the map and of a list's names erased by text** (Digimon World
+//! (USA)). The English text is set in letters of different widths, so its
+//! `drawString2` (0x80100948) has seven codes of its own, 0x16..0x1C, that move
+//! to a column (105, 105, 96, 156, 180, 160, 100) and clear the text area there
+//! first. They clear as many pixels as the column's number, from where the
+//! text is, instead of clearing up to the column: the shop's amount box ("name,
+//! price, amount, total") reaches the last one (180) at pixel 172 and clears
+//! 172..352 of an area 256 wide, and the 48x12 texels behind it in VRAM
+//! (768, 256) are a piece of the field's map: the black rectangle on File
+//! City's ground after buying something, until that piece is loaded again.
+//! Birdramon's list does the same from its column 160, and the item bank's
+//! left list (column 100, in the left half, 128 wide) erases the first letters
+//! of the right list's names on the same line. The fix keeps what they clear,
+//! cut off at the end of the text area, and for the bank's column at the end of
+//! its half. Japan and Europe have no such codes.
+//!
 //! The patches are written every frame while the USA executable is in RAM
 //! (the first two entries of `BGM_TRACK_NAMES` hold their shipped values) or
 //! the battle overlay is (its shipped bytes), through the same per-frame
@@ -146,6 +162,61 @@ const END_CHECK_SHIPPED: [u32; 3] = [0x2401_0030, 0x1081_0015, 0x0000_0000];
 /// The first word fixed: `addiu at, zero, 0`.
 const END_CHECK_FIXED: u32 = 0x2401_0000;
 
+/// `drawString2(u8 *str, s16 x, s16 y)`.
+const DRAW_STRING2: u32 = 0x8010_0948;
+
+/// The column codes of `drawString2` (see the module notes): (address,
+/// shipped word, fixed word). What lies between them stays as shipped, the
+/// seven old returns of `jal clearTextSubArea` included: a save state taken
+/// in one of those calls carries on with them.
+const COLUMNS: [(u32, u32, u32); 45] = [
+    (0x8010_09BC, 0x1041_00A9, 0x1041_0063), // beq   v0, at, column
+    (0x8010_09C0, 0x0000_0000, 0x2411_00B4), // li    s1, 180
+    (0x8010_09C8, 0x1041_0098, 0x1041_0060), // beq   v0, at, column
+    (0x8010_09CC, 0x0000_0000, 0x2411_009C), // li    s1, 156
+    (0x8010_09D4, 0x1041_0087, 0x1041_005D), // beq   v0, at, column
+    (0x8010_09D8, 0x0000_0000, 0x2411_0060), // li    s1, 96
+    (0x8010_09E0, 0x1041_0076, 0x1041_004F), // beq   v0, at, column1c
+    (0x8010_09E4, 0x0000_0000, 0x2411_0064), // li    s1, 100
+    (0x8010_09EC, 0x1041_0065, 0x1041_0057), // beq   v0, at, column
+    (0x8010_09F0, 0x0000_0000, 0x2411_00A0), // li    s1, 160
+    (0x8010_09F8, 0x1041_0054, 0x1041_0054), // beq   v0, at, column
+    (0x8010_09FC, 0x0000_0000, 0x2411_0069), // li    s1, 105
+    (0x8010_0A04, 0x1041_0042, 0x1041_0042), // beq   v0, at, column16
+    (0x8010_0A08, 0x0000_0000, 0x2411_0069), // li    s1, 105
+    (0x8010_0B10, 0x0270_1020, 0x2403_0100), // column16: li v1, 256
+    (0x8010_0B14, 0x2042_FFFA, 0x0270_1020), // add   v0, s3, s0         x + pos
+    (0x8010_0B18, 0xA7A2_003C, 0x1000_000E), // b     width
+    (0x8010_0B1C, 0xA7B4_003E, 0x2042_FFFA), // addi  v0, v0, -6
+    (0x8010_0B20, 0x2402_0069, 0x1000_000B), // column1c: b left
+    (0x8010_0B24, 0xA7A2_0040, 0x2663_0080), // addiu v1, s3, 128
+    (0x8010_0B28, 0x2402_000C, 0x0000_0000), // nop
+    (0x8010_0B2C, 0x2652_0001, 0x0000_0000), // nop
+    (0x8010_0B30, 0xA7A2_0042, 0x0000_0000), // nop
+    (0x8010_0B34, 0x0C04_32F1, 0x0000_0000), // nop
+    (0x8010_0B38, 0x27A4_003C, 0x0000_0000), // nop
+    (0x8010_0B4C, 0x0270_1020, 0x2403_0100), // column: li v1, 256
+    (0x8010_0B50, 0xA7A2_003C, 0x0270_1020), // left: add v0, s3, s0
+    (0x8010_0B54, 0xA7B4_003E, 0x0062_1822), // width: sub v1, v1, v0    room up to the end
+    (0x8010_0B58, 0x2402_0069, 0x0223_082A), // slt   at, s1, v1
+    (0x8010_0B5C, 0xA7A2_0040, 0x1020_0002), // beq   at, zero, done
+    (0x8010_0B60, 0x2402_000C, 0xA7A2_003C), // sh    v0, 60(sp)         rect.x
+    (0x8010_0B64, 0x2652_0001, 0x0220_1821), // addu  v1, s1, zero
+    (0x8010_0B68, 0xA7A2_0042, 0x1000_0006), // done: b clear
+    (0x8010_0B6C, 0x0C04_32F1, 0xA7B4_003E), // sh    s4, 62(sp)         rect.y
+    (0x8010_0B70, 0x27A4_003C, 0x0000_0000), // nop
+    (0x8010_0B84, 0x0270_1020, 0x1860_0005), // clear: blez v1, next
+    (0x8010_0B88, 0xA7A2_003C, 0xA7A3_0040), // sh    v1, 64(sp)         rect.w
+    (0x8010_0B8C, 0xA7B4_003E, 0x2402_000C), // li    v0, 12
+    (0x8010_0B90, 0x2402_00A0, 0xA7A2_0042), // sh    v0, 66(sp)         rect.h
+    (0x8010_0B94, 0xA7A2_0040, 0x0C04_32F1), // jal   clearTextSubArea
+    (0x8010_0B98, 0x2402_000C, 0x27A4_003C), // addiu a0, sp, 60
+    (0x8010_0B9C, 0x2652_0001, 0x2652_0001), // next: addiu s2, s2, 1
+    (0x8010_0BA0, 0xA7A2_0042, 0x1000_FF78), // b     0x80100984         the next character
+    (0x8010_0BA4, 0x0C04_32F1, 0x0220_8021), // addu  s0, s1, zero       pos = the column
+    (0x8010_0BA8, 0x27A4_003C, 0x0000_0000), // nop
+];
+
 /// The battle results fix (see the module notes), each part written while
 /// its own shipped bytes are in RAM.
 fn battle_results_patches() -> Vec<MemoryPatch> {
@@ -154,6 +225,24 @@ fn battle_results_patches() -> Vec<MemoryPatch> {
         MemoryPatch::always(MP_BONUS_TEXT, MP_BONUS_TEXT_FIXED.to_vec(), Some((MP_BONUS_TEXT, MP_BONUS_TEXT_SHIPPED.to_vec()))),
         MemoryPatch::always(END_CHECK, END_CHECK_FIXED.to_le_bytes().to_vec(), Some((END_CHECK, words(&END_CHECK_SHIPPED)))),
     ]
+}
+
+/// The text column fix (see the module notes): runs of words, written while
+/// the executable is in RAM (the function's shipped first words).
+fn column_patches(exe: &PsxExe) -> Vec<MemoryPatch> {
+    let guard = exe_bytes(exe, DRAW_STRING2, 16).map(|b| (DRAW_STRING2, b.to_vec()));
+    if guard.is_none() || COLUMNS.iter().any(|&(at, old, _)| exe_word(exe, at) != Some(old)) {
+        log::warn!("unexpected executable; the text column fix left out");
+        return Vec::new();
+    }
+    let mut runs: Vec<(u32, Vec<u8>)> = Vec::new();
+    for &(at, _, new) in &COLUMNS {
+        match runs.last_mut() {
+            Some((start, b)) if *start + b.len() as u32 == at => b.extend(new.to_le_bytes()),
+            _ => runs.push((at, new.to_le_bytes().to_vec())),
+        }
+    }
+    runs.into_iter().map(|(at, b)| MemoryPatch::always(at, b, guard.clone())).collect()
 }
 
 /// `n` bytes of the executable's image at `addr`, if it has them.
@@ -187,6 +276,7 @@ pub fn patches(serial: &str, exe: &PsxExe) -> Vec<MemoryPatch> {
             && exe_bytes(exe, at, old.len() + 1).is_some_and(|b| &b[..old.len()] == old.as_bytes() && b[old.len()] == 0)
     });
     let mut out = battle_results_patches();
+    out.extend(column_patches(exe));
     let Some(guard) = exe_bytes(exe, TITLE_TABLE, 8).filter(|_| code_ok && titles_ok) else {
         log::warn!("{serial}: unexpected executable; the jukebox fix left out");
         return out;
@@ -219,6 +309,12 @@ mod tests {
         for &(i, at, old, _) in &TITLES {
             put(TITLE_TABLE + 4 * i as u32, &at.to_le_bytes());
             put(at, old.as_bytes());
+        }
+        for (i, w) in DRAW_STRING2_SHIPPED.iter().enumerate() {
+            put(DRAW_STRING2 + 4 * i as u32, &w.to_le_bytes());
+        }
+        for &(at, old, _) in &COLUMNS {
+            put(at, &old.to_le_bytes());
         }
         PsxExe {
             pc: 0x800A_0000,
@@ -286,13 +382,13 @@ mod tests {
         let exe = usa_exe();
         assert!(supported("SLUS-01032") && !supported("SLES-02914") && !supported("SLPS-01797"));
         let p = patches("SLUS-01032", &exe);
-        assert_eq!(p.len(), 3 + 1 + TITLES.len());
+        assert_eq!(p.len(), 3 + COLUMN_RUNS + 1 + TITLES.len());
         assert!(patches("SLES-02914", &exe).is_empty());
         // Another build of the executable keeps its jukebox (the battle
         // results fix checks the battle overlay in RAM instead).
         let mut other = usa_exe();
         other.text[(PAD_WITH_SPACES - other.load_addr) as usize] ^= 1;
-        assert_eq!(patches("SLUS-01032", &other).len(), 3);
+        assert_eq!(patches("SLUS-01032", &other).len(), 3 + COLUMN_RUNS);
 
         // The patches wait for the executable to be in RAM, then write.
         let bios = vec![0u8; 512 * 1024];
@@ -315,6 +411,68 @@ mod tests {
         let got: Vec<u8> = (0..=new.len() as u32).map(|i| psx.bus.peek8(at + i)).collect();
         assert_eq!(&got[..new.len()], new.as_bytes());
         assert_eq!(got[new.len()], 0);
+    }
+
+    /// `drawString2`'s first words.
+    const DRAW_STRING2_SHIPPED: [u32; 4] = [0x27BD_FFB8, 0xAFBF_0030, 0xAFB7_002C, 0xAFB6_0028];
+
+    /// How many runs of words `COLUMNS` is: seven in the dispatch, three after it.
+    const COLUMN_RUNS: usize = 10;
+
+    /// A column code of `drawString2` at text position `pos`, with the shipped
+    /// or the fixed words: what it clears (x, width), if anything.
+    fn column(fixed: bool, code: u32, x: u32, pos: u32) -> Option<(i32, i32)> {
+        const SP: u32 = 0x8018_0000;
+        let bios = vec![0u8; 512 * 1024];
+        let mut psx = Psx::new(&bios, VideoStandard::Ntsc);
+        // The dispatch's own loads of the codes.
+        for (at, c) in [(0x8010_09B8, 0x1A), (0x8010_09C4, 0x19), (0x8010_09D0, 0x18), (0x8010_09DC, 0x1C), (0x8010_09E8, 0x1B), (0x8010_09F4, 0x17), (0x8010_0A00, 0x16)] {
+            psx.bus.poke32(at, 0x2401_0000 | c);
+        }
+        for &(at, old, new) in &COLUMNS {
+            psx.bus.poke32(at, if fixed { new } else { old });
+        }
+        // clearTextSubArea: the rectangle's address kept, back to the caller.
+        psx.bus.poke32(0x8010_CBC4, 0x03E0_0008); // jr ra
+        psx.bus.poke32(0x8010_CBC8, 0xAFA4_0000); // sw a0, 0(sp)
+        for (r, v) in [(2, code), (16, pos), (18, 0x8013_0000), (19, x), (20, 24), (29, SP)] {
+            psx.cpu.set_reg(r, v);
+        }
+        psx.cpu.set_pc(0x8010_09B8);
+        let mut steps = 0;
+        while !matches!(psx.cpu.pc, 0x8010_0984 | 0x8010_0B3C) {
+            psx.cpu.step(&mut psx.bus);
+            steps += 1;
+            assert!(steps < 200, "code {code:#x} runs away");
+        }
+        let rect = psx.bus.peek32(SP);
+        if fixed {
+            let column = [105, 105, 96, 156, 180, 160, 100][code as usize - 0x16];
+            assert_eq!((psx.cpu.reg(16), psx.cpu.reg(18)), (column, 0x8013_0001));
+        }
+        let half = |o: u32| psx.bus.peek8(rect + o) as i32 | (psx.bus.peek8(rect + o + 1) as i8 as i32) << 8;
+        (rect != 0).then(|| {
+            assert_eq!((half(2), half(6)), (24, 12));
+            (half(0), half(4))
+        })
+    }
+
+    #[test]
+    fn column_codes_clear_the_text_area_only() {
+        let widths = [105, 105, 96, 156, 180, 160, 100];
+        for code in 0x16..=0x1Cu32 {
+            let w = widths[code as usize - 0x16];
+            for x in [0, 128] {
+                for pos in [0u32, 6, 60, 77, 100, 127, 141, 172, 200, 250] {
+                    let from = (x + pos) as i32 - if code == 0x16 { 6 } else { 0 };
+                    let end = if code == 0x1C { x as i32 + 128 } else { 256 };
+                    let want = w.min(end - from);
+                    assert_eq!(column(true, code, x, pos), (want > 0).then_some((from, want)), "code {code:#x} at {x}+{pos}");
+                }
+            }
+        }
+        // As shipped: past the end.
+        assert_eq!(column(false, 0x16, 128, 60), Some((182, 105)));
     }
 
     /// `BTL_drawBattleEndText` (USA) on a text until nothing more is drawn:
