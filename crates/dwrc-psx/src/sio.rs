@@ -63,6 +63,9 @@ impl Sio {
         *self = Self::new();
         self.pads = pads;
         self.cards = cards;
+        // A transfer cut short by the reset isn't picked up again.
+        self.pads.iter_mut().for_each(Pad::reset_protocol);
+        self.cards.iter_mut().flatten().for_each(MemoryCard::reset_protocol);
     }
 
     fn port(&self) -> usize {

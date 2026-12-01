@@ -231,6 +231,11 @@ fn run(
         target += ft / speed;
         let now = Instant::now();
         if target > now {
+            // Never more than a frame or so (a frame lasts 0.2 s at most):
+            // the thread has to stay there for commands and for quitting.
+            if target - now > Duration::from_millis(250) {
+                target = now + Duration::from_millis(250);
+            }
             std::thread::sleep(target - now);
         } else if now - target > Duration::from_millis(250) {
             target = now; // fell far behind (e.g. window dragged); resync

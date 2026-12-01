@@ -403,6 +403,7 @@ fn run(args: &[String]) -> Result<()> {
 /// poke8|poke16|poke32 <addr> <value>
 /// key [shift+|ctrl+|alt+]<key>     a key press for mods (dwrc.on_key), e.g. key shift+1
 /// savestate <slot> / loadstate <slot>
+/// reset                            the console's reset button
 /// pcs <frames> [lo hi]             sample where the CPU runs (optionally only lo..hi)
 /// prof <frames> [ms] [BTN[+BTN]]   host time per frame (buttons held); lists frames slower than ms
 /// cd                               what the CD-ROM drive is doing (mode, XA-ADPCM)
@@ -546,6 +547,13 @@ fn serve(psx: &mut Psx, mods: &mut dwrc_mods::ModRuntime, script: &[(u64, Button
                     m.reset();
                 }
                 Ok(format!("loaded slot {n}"))
+            }
+            ["reset"] => {
+                psx.reset();
+                if let Some(m) = mouse.borrow_mut().as_mut() {
+                    m.reset();
+                }
+                Ok(format!("reset at frame {frame}"))
             }
             ["mouse", on] => {
                 let mut m = mouse.borrow_mut();

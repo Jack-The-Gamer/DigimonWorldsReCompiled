@@ -129,9 +129,15 @@ impl Psx {
         self.engine.translate_ms()
     }
 
+    /// The console's reset button: everything starts as when it was switched
+    /// on, with fast boot armed again and nothing translated kept.
     pub fn reset(&mut self) {
         self.cpu.reset();
         self.bus.reset();
+        self.engine.flush(&mut self.bus);
+        if self.fast_boot.is_some() {
+            self.arm_fast_boot();
+        }
     }
 
     /// Fits the console with `bus::RAM_SIZE` (retail) or `bus::DEV_RAM_SIZE`

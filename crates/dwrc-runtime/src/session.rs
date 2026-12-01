@@ -209,7 +209,7 @@ impl Session {
             m.after_frame(&mut self.psx);
         }
         let c = self.psx.bus.cycles;
-        let dc = c - self.last_frame_cycles;
+        let dc = c.saturating_sub(self.last_frame_cycles);
         self.last_frame_cycles = c;
         self.last_frame_time = Duration::from_nanos(dc * 1_000_000_000 / CPU_CLOCK);
         if self.last_flush.elapsed() > Duration::from_secs(2) {
@@ -330,6 +330,8 @@ impl Session {
     pub fn reset(&mut self) {
         self.flush_memcards();
         self.psx.reset();
+        // The console's clock starts over with it.
+        self.last_frame_cycles = self.psx.bus.cycles;
         if let Some(m) = &mut self.mouse {
             m.reset();
         }

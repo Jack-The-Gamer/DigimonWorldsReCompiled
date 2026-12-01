@@ -239,9 +239,15 @@ impl Bus {
             0x0007_0777, // exp2 delay
             0x0003_1125, // common delay
         ];
+        self.ram_size_reg = 0x0000_0B88;
+        self.cache_ctrl = 0;
+        self.post = 0;
         self.recompute_timings();
         self.cycles = 0;
         self.events = [NEVER; EVENT_COUNT];
+        self.cap = NEVER;
+        self.frame_done = false;
+        self.invalidation = Invalidation::default();
         self.irq = Irq::default();
         self.dma = Dma::new();
         self.timers = Timers::new();
