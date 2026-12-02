@@ -65,9 +65,56 @@
 //! cut off at the end of the text area, and for the bank's column at the end of
 //! its half. Japan and Europe have no such codes.
 //!
+//! **The tamer's hands apart from his sleeves** (all three releases). The
+//! Player page of the Triangle menu shows the tamer big, in the first pose of
+//! his standing animation (`renderDigiviceEntity`: `startAnimation(entity, 0)`
+//! and one tick, every frame). In that pose each wrist is turned by -248
+//! (-22°, of 4096) about its z axis, so the hand nearest the camera sits
+//! beside its open cuff instead of coming out of it: it looks cut off from the
+//! arm. The pose is the same, mirrored, for both arms, in the model file
+//! `CHDAT/MMD0/BOYS.MMD` (the same on all three discs), which the game reads
+//! whole into `TAMER_MODEL_BUFFER` (USA 0x801A1398, Europe 0x801B83E8, Japan
+//! 0x801B84A8): its animation table at +0x3AD0, the standing animation at
+//! +0x3B70 (frame count, then rotation and location of bones 1..16, three
+//! halfwords each; bone 6 holds the right hand on screen, bone 9 the left,
+//! after the arms' 4, 5 and 7, 8). The fix turns both wrists to 0 there. The
+//! animation moves each bone by steps from its first pose, so in the field the
+//! wrists stay that much straighter while he stands; nothing else uses the
+//! pose. Written while the two arms' first pose is as shipped.
+//!
+//! **The end of an older, longer name left in a save's names** (Digimon
+//! World (USA)). The memory card list shows each save's tamer and Digimon
+//! from the save's header (`loadSaveSlotData` reads 13 bytes at 0x12 and 17
+//! at 0x20 of the file: the title at +0xE and +0x1C). Each save builds the
+//! title in `SAVE_FILE` (0x8013192C), which still holds the last save's: the
+//! template "Digimon" in Shift-JIS (14 bytes and a zero), the slot's label at
+//! +8, then the two names with `_strncpy` (0x80112CF4), which copies up to its
+//! source's zero but writes no zero itself. So saving Agumon over a save of
+//! MetalGreymon lists "Agumonreymon". Europe and Japan copy the template with
+//! the real `strncpy`, which clears the whole title first. The fix rewrites
+//! `_strncpy` in its own 16 words to fill the rest of its field with zeros,
+//! like `strncpy`, and the label's three calls (new game, overwrite, in-game
+//! save; 0x801108AC, 0x80111430, 0x80111FEC) copy its 2 characters instead
+//! of 4: a padded label would end the card's title right after it (the BIOS's
+//! card screen shows "Ｄｉｇｉ 1ｏｎＪａｃｋ"), and the labels of slots 7 and 8
+//! (" 7 ", " 8 ") wrote their space over half of a Shift-JIS letter. Saves
+//! made before keep their names until saved again. Nothing else calls
+//! `_strncpy` (its 9 calls are these three triples, on the whole disc).
+//!
+//! The list also showed only 96 pixels of the Digimon's name, beside the
+//! tamer's (`drawSaveSlotText` draws it at 0x6C in the text area, and
+//! `renderSaveSlotBox` shows 0x60 from there): MetalGreymon, MetalMamemon
+//! and Machinedramon lost their last letter, and the 17 characters a save
+//! holds (more with mods that add Digimon: "HerculesKabu") never fit. The
+//! slot's second line, for a location the English release never fills (its
+//! header has none), shows 224 pixels from under the tamer's name: the
+//! Digimon's name goes there, as in the European release, and the empty
+//! location where it was (the two strings' pointers swapped, in the list and
+//! in the box above the slot's Yes/No question).
+//!
 //! The patches are written every frame while the USA executable is in RAM
 //! (the first two entries of `BGM_TRACK_NAMES` hold their shipped values) or
-//! the battle overlay is (its shipped bytes), through the same per-frame
+//! the battle overlay is (its shipped bytes), or the tamer's model, through the same per-frame
 //! patch list as the mods' `[[patch]]` (`ModRuntime::patches`), so they also
 //! come back after a reset or after loading a state made without them.
 //! Addresses from dw_decomp's `us` symbols; the executable and the overlay
@@ -217,6 +264,98 @@ const COLUMNS: [(u32, u32, u32); 45] = [
     (0x8010_0BA8, 0x27A4_003C, 0x0000_0000), // nop
 ];
 
+/// `_strncpy(u8 *dst, u8 *src, s32 n)`: 16 words.
+const STRNCPY: u32 = 0x8011_2CF4;
+const STRNCPY_SHIPPED: [u32; 16] = [
+    0x1000_000A, 0x0000_3821, 0x80A3_0000, 0x0000_0000, 0x1060_0009, 0x0000_0000, 0x0080_1021, 0x24A5_0001, //
+    0x2444_0001, 0xA043_0000, 0x20E7_0001, 0x00E6_082A, 0x1420_FFF5, 0x0000_0000, 0x03E0_0008, 0x0080_1021,
+];
+/// The fixed version: the same copy, then zeros up to `n` bytes; returns the
+/// end of what it copied, as before.
+const STRNCPY_FIXED: [u32; 16] = [
+    0x0080_1021, // addu  v0, a0, zero
+    0x18C0_000B, // loop: blez a2, out
+    0x24C6_FFFF, // addiu a2, a2, -1
+    0x90A3_0000, // lbu   v1, 0(a1)
+    0x24A5_0001, // addiu a1, a1, 1
+    0x1060_0004, // beq   v1, zero, pad
+    0x0046_4021, // addu  t0, v0, a2        the last byte of the field
+    0xA043_0000, // sb    v1, 0(v0)
+    0x1000_FFF8, // b     loop
+    0x2442_0001, // addiu v0, v0, 1
+    0xA100_0000, // pad: sb zero, 0(t0)     zeros from the field's end back to v0
+    0x1502_FFFE, // bne   t0, v0, pad
+    0x2508_FFFF, // addiu t0, t0, -1
+    0x03E0_0008, // out: jr ra
+    0x0000_0000, // nop
+    0x0000_0000, // nop
+];
+/// The slot label's `_strncpy` calls: `addiu a2, zero, 4` in their delay
+/// slots, made 2.
+const LABEL_LENGTHS: [u32; 3] = [0x8011_08AC, 0x8011_1430, 0x8011_1FEC];
+const LABEL_LENGTH_SHIPPED: u32 = 0x2406_0004;
+const LABEL_LENGTH_FIXED: u32 = 0x2406_0002;
+
+/// The Digimon's name on the slot's second line (see the module notes):
+/// the string pointers of the two last `drawString` calls swapped, Digimon
+/// and location (address, shipped word, fixed word).
+const NAME_ROWS: [(u32, u32, u32); 4] = [
+    (0x8010_FB34, 0x2604_0018, 0x2604_002C), // drawSaveSlotText: addiu a0, s0, 44   location at (0x6C, row + 12)
+    (0x8010_FB50, 0x2604_002C, 0x2604_0018), //                   addiu a0, s0, 24   Digimon at (0x18, row + 24)
+    (0x8010_F04C, 0x2444_0018, 0x2444_002C), // the question's box: addiu a0, v0, 44 location at (0x6C, 12)
+    (0x8010_F080, 0x2444_002C, 0x2444_0018), //                     addiu a0, v0, 24 Digimon at (0, 24)
+];
+
+/// The save names fix (see the module notes), written while the executable
+/// is in RAM (`cond`), if the executable is the shipped one.
+fn save_name_patches(exe: &PsxExe, cond: &Option<(u32, Vec<u8>)>) -> Vec<MemoryPatch> {
+    let code_ok = STRNCPY_SHIPPED.iter().enumerate().all(|(i, &w)| exe_word(exe, STRNCPY + 4 * i as u32) == Some(w));
+    let rows_ok = NAME_ROWS.iter().all(|&(at, old, _)| exe_word(exe, at) == Some(old));
+    if !code_ok || !rows_ok || LABEL_LENGTHS.iter().any(|&at| exe_word(exe, at) != Some(LABEL_LENGTH_SHIPPED)) {
+        log::warn!("unexpected executable; the save names fix left out");
+        return Vec::new();
+    }
+    let mut out = vec![MemoryPatch::always(STRNCPY, words(&STRNCPY_FIXED), cond.clone())];
+    out.extend(LABEL_LENGTHS.iter().map(|&at| MemoryPatch::always(at, LABEL_LENGTH_FIXED.to_le_bytes().to_vec(), cond.clone())));
+    out.extend(NAME_ROWS.iter().map(|&(at, _, new)| MemoryPatch::always(at, new.to_le_bytes().to_vec(), cond.clone())));
+    out
+}
+
+/// `TAMER_MODEL_BUFFER` on each release.
+const TAMER_MODEL_BUFFERS: [(&str, u32); 3] = [("SLUS-01032", 0x801A_1398), ("SLES-02914", 0x801B_83E8), ("SLPS-01797", 0x801B_84A8)];
+
+/// Where the first pose of bone 4 (the first arm's upper arm) is in the
+/// model file: the standing animation at +0x3B70, a frame count, then 12
+/// bytes per bone from bone 1.
+const ARMS_POSE: u32 = 0x3B70 + 2 + 3 * 12;
+
+/// Bones 4..9 in the first pose as shipped: rotation x, y, z and location x,
+/// y, z (the two arms, mirrored: upper arm, forearm, hand).
+const ARMS_SHIPPED: [i16; 36] = [
+    -145, 1854, 400, 50, 0, -42, //
+    11, 14, -888, 45, 0, 0, //
+    152, 383, -248, 47, 0, 0, //
+    145, -1854, 400, 50, 0, 42, //
+    -11, -14, -888, 45, 0, 0, //
+    -152, -383, -248, 47, 0, 0,
+];
+
+/// The wrists' z rotations among them (halfword indices into `ARMS_SHIPPED`).
+const WRISTS_Z: [usize; 2] = [14, 32];
+
+/// The hands fix (see the module notes): the arms' pose with both wrists'
+/// z rotation 0, written from the first wrist on, while it is as shipped.
+fn hands_patch(serial: &str) -> Option<MemoryPatch> {
+    let &(_, buffer) = TAMER_MODEL_BUFFERS.iter().find(|(s, _)| *s == serial)?;
+    let mut fixed = ARMS_SHIPPED;
+    for i in WRISTS_Z {
+        fixed[i] = 0;
+    }
+    let bytes = |p: &[i16]| p.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let at = buffer + ARMS_POSE;
+    Some(MemoryPatch::always(at + 2 * WRISTS_Z[0] as u32, bytes(&fixed[WRISTS_Z[0]..=WRISTS_Z[1]]), Some((at, bytes(&ARMS_SHIPPED)))))
+}
+
 /// The battle results fix (see the module notes), each part written while
 /// its own shipped bytes are in RAM.
 fn battle_results_patches() -> Vec<MemoryPatch> {
@@ -261,22 +400,28 @@ fn words(w: &[u32]) -> Vec<u8> {
 
 /// Whether a release (by serial) has fixes here.
 pub fn supported(serial: &str) -> bool {
-    serial == SERIAL
+    TAMER_MODEL_BUFFERS.iter().any(|(s, _)| *s == serial)
 }
 
-/// The patches for this release, or none for another release or when the
-/// executable is not the one the fixes were written for (logged).
+/// The patches for this release, or none for another release; the USA ones
+/// only when the executable is the one they were written for (logged).
 pub fn patches(serial: &str, exe: &PsxExe) -> Vec<MemoryPatch> {
+    let mut out: Vec<MemoryPatch> = hands_patch(serial).into_iter().collect();
     if serial != SERIAL {
-        return Vec::new();
+        return out;
     }
     let code_ok = PAD_SHIPPED.iter().enumerate().all(|(i, &w)| exe_word(exe, PAD_WITH_SPACES + 4 * i as u32) == Some(w));
     let titles_ok = TITLES.iter().all(|&(i, at, old, _)| {
         exe_word(exe, TITLE_TABLE + 4 * i as u32) == Some(at)
             && exe_bytes(exe, at, old.len() + 1).is_some_and(|b| &b[..old.len()] == old.as_bytes() && b[old.len()] == 0)
     });
-    let mut out = battle_results_patches();
+    out.extend(battle_results_patches());
     out.extend(column_patches(exe));
+    // The executable is in RAM: the title table's first two entries (no fix changes them).
+    let in_ram = exe_bytes(exe, TITLE_TABLE, 8).map(|b| (TITLE_TABLE, b.to_vec()));
+    if in_ram.is_some() {
+        out.extend(save_name_patches(exe, &in_ram));
+    }
     let Some(guard) = exe_bytes(exe, TITLE_TABLE, 8).filter(|_| code_ok && titles_ok) else {
         log::warn!("{serial}: unexpected executable; the jukebox fix left out");
         return out;
@@ -314,6 +459,13 @@ mod tests {
             put(DRAW_STRING2 + 4 * i as u32, &w.to_le_bytes());
         }
         for &(at, old, _) in &COLUMNS {
+            put(at, &old.to_le_bytes());
+        }
+        put(STRNCPY, &words(&STRNCPY_SHIPPED));
+        for at in LABEL_LENGTHS {
+            put(at, &LABEL_LENGTH_SHIPPED.to_le_bytes());
+        }
+        for &(at, old, _) in &NAME_ROWS {
             put(at, &old.to_le_bytes());
         }
         PsxExe {
@@ -380,15 +532,17 @@ mod tests {
     #[test]
     fn only_the_usa_executable_gets_the_fixes() {
         let exe = usa_exe();
-        assert!(supported("SLUS-01032") && !supported("SLES-02914") && !supported("SLPS-01797"));
+        assert!(supported("SLUS-01032") && supported("SLES-02914") && supported("SLPS-01797") && !supported("SLUS-01193"));
         let p = patches("SLUS-01032", &exe);
-        assert_eq!(p.len(), 3 + COLUMN_RUNS + 1 + TITLES.len());
-        assert!(patches("SLES-02914", &exe).is_empty());
+        assert_eq!(p.len(), 1 + 3 + COLUMN_RUNS + SAVE_NAMES + 1 + TITLES.len());
+        // Europe and Japan: the hands only.
+        assert_eq!(patches("SLES-02914", &exe).len(), 1);
+        assert!(patches("SLUS-01193", &exe).is_empty());
         // Another build of the executable keeps its jukebox (the battle
         // results fix checks the battle overlay in RAM instead).
         let mut other = usa_exe();
         other.text[(PAD_WITH_SPACES - other.load_addr) as usize] ^= 1;
-        assert_eq!(patches("SLUS-01032", &other).len(), 3 + COLUMN_RUNS);
+        assert_eq!(patches("SLUS-01032", &other).len(), 1 + 3 + COLUMN_RUNS + SAVE_NAMES);
 
         // The patches wait for the executable to be in RAM, then write.
         let bios = vec![0u8; 512 * 1024];
@@ -411,6 +565,83 @@ mod tests {
         let got: Vec<u8> = (0..=new.len() as u32).map(|i| psx.bus.peek8(at + i)).collect();
         assert_eq!(&got[..new.len()], new.as_bytes());
         assert_eq!(got[new.len()], 0);
+    }
+
+    #[test]
+    fn the_wrists_are_straightened_once_the_pose_is_as_shipped() {
+        let bios = vec![0u8; 512 * 1024];
+        let mut psx = Psx::new(&bios, VideoStandard::Ntsc);
+        let at = 0x801B_83E8 + ARMS_POSE;
+        let mut p = hands_patch("SLES-02914").unwrap();
+        p.apply(&mut psx.bus);
+        assert_eq!(psx.bus.peek32(at), 0, "nothing written without the model");
+        for (i, v) in ARMS_SHIPPED.iter().enumerate() {
+            psx.bus.poke16(at + 2 * i as u32, *v as u16);
+        }
+        p.apply(&mut psx.bus);
+        let pose: Vec<i16> = (0..36).map(|i| psx.bus.peek16(at + 2 * i) as i16).collect();
+        for (i, (&got, &shipped)) in pose.iter().zip(&ARMS_SHIPPED).enumerate() {
+            assert_eq!(got, if WRISTS_Z.contains(&i) { 0 } else { shipped }, "halfword {i}");
+        }
+        // The wrists in the file: bone 6's and bone 9's z rotation.
+        assert_eq!(ARMS_POSE + 2 * WRISTS_Z[0] as u32, 0x3BB2);
+        assert_eq!(ARMS_POSE + 2 * WRISTS_Z[1] as u32, 0x3BD6);
+    }
+
+    /// The save names fix: `_strncpy`, the three label lengths and the four name rows.
+    const SAVE_NAMES: usize = 8;
+
+    /// Runs `_strncpy(buf, src, n)` (as `code`) on the reference interpreter
+    /// over a buffer of 0xEE: the buffer after it, and the pointer it returned.
+    fn copy(code: &[u32], src: &[u8], n: u32) -> (Vec<u8>, u32) {
+        const BUF: u32 = 0x8010_0000;
+        const SRC: u32 = 0x8010_0100;
+        const RET: u32 = 0x8000_1000;
+        let bios = vec![0u8; 512 * 1024];
+        let mut psx = Psx::new(&bios, VideoStandard::Ntsc);
+        for (i, &w) in code.iter().enumerate() {
+            psx.bus.poke32(STRNCPY + 4 * i as u32, w);
+        }
+        for i in 0..32 {
+            psx.bus.poke8(BUF + i, 0xEE);
+        }
+        for (i, &b) in src.iter().chain([0u8].iter()).enumerate() {
+            psx.bus.poke8(SRC + i as u32, b);
+        }
+        psx.cpu.set_reg(4, BUF);
+        psx.cpu.set_reg(5, SRC);
+        psx.cpu.set_reg(6, n);
+        psx.cpu.set_reg(31, RET);
+        psx.cpu.set_pc(STRNCPY);
+        let mut steps = 0;
+        while psx.cpu.pc != RET {
+            psx.cpu.step(&mut psx.bus);
+            steps += 1;
+            assert!(steps < 1000, "_strncpy({n}) runs away");
+        }
+        ((0..32).map(|i| psx.bus.peek8(BUF + i)).collect(), psx.cpu.reg(2))
+    }
+
+    #[test]
+    fn save_names_are_padded_with_zeros() {
+        const BUF: u32 = 0x8010_0000;
+        let full_width_jack = [0x82, 0x69, 0x82, 0x81, 0x82, 0x83, 0x82, 0x8B];
+        for src in [&b""[..], b" 7 ", b"Agumon", b"MetalGreymon", b"HerculesKabuterimon", &full_width_jack] {
+            for n in [0u32, 2, 4, 13, 17] {
+                let (old, old_end) = copy(&STRNCPY_SHIPPED, src, n);
+                let (new, new_end) = copy(&STRNCPY_FIXED, src, n);
+                let len = src.len().min(n as usize);
+                // The same copy and the same returned end...
+                assert_eq!(new_end, old_end, "{src:?} {n}");
+                assert_eq!(new_end, BUF + len as u32);
+                assert_eq!(&new[..len], &src[..len]);
+                assert_eq!(new[..len], old[..len]);
+                assert!(old[len..].iter().all(|&b| b == 0xEE));
+                // ...then zeros to the field's end, and nothing past it.
+                assert!(new[len..n as usize].iter().all(|&b| b == 0), "{src:?} {n}: {new:?}");
+                assert!(new[n as usize..].iter().all(|&b| b == 0xEE), "{src:?} {n}: {new:?}");
+            }
+        }
     }
 
     /// `drawString2`'s first words.
