@@ -271,6 +271,23 @@ impl Canvas {
             .unwrap_or_else(|| {
                 let (dx, stretch) = anchor(b, self.width(), m);
                 if dx != 0 {
+                    // Against a window across the screen drawn before it in
+                    // this picture, or lined up with it, it stays with the
+                    // window, as `anchored_groups` has it once there are
+                    // groups (Digimon World 1's menu tabs and their labels in
+                    // the first picture after a save state load went to the
+                    // left edge). With the pieces just drawn that it joins
+                    // (`group_members`): a label's text, 3 pixels above the
+                    // window, is drawn right after its shadow, which touches it.
+                    let area = |g: &[i32; 4]| (g[1] - g[0] + 1) as i64 * (g[3] - g[2] + 1) as i64;
+                    let inside = |p: &[i32; 4], q: &[i32; 4]| holding(p, q) || on(*p, *q);
+                    let joins = |g: &[i32; 4]| *g != b && b[0] <= g[1] + 1 && g[0] <= b[1] + 1 && b[2] <= g[3] + 1 && g[2] <= b[3] + 1 && !inside(&b, g) && !inside(g, &b);
+                    let n = self.drawn.len();
+                    let group = self.drawn[n.saturating_sub(RUN as usize)..].iter().filter(|(g, _)| joins(g)).fold(b, |u, (g, _)| [u[0].min(g[0]), u[1].max(g[1]), u[2].min(g[2]), u[3].max(g[3])]);
+                    let window = self.drawn.iter().filter(|(w, _)| *w != b && spans(*w, self.width()) && (against(w, &group) || lined_up(w, &group, dx))).max_by_key(|(w, _)| area(w));
+                    if let Some(&(_, wdx)) = window {
+                        return (wdx, None);
+                    }
                     return (dx, (stretch && self.stretch).then_some((b[0] + b[1]) / 2));
                 }
                 // A new element (no groups for it yet): beside a piece moved
@@ -418,6 +435,20 @@ fn anchor(b: [i32; 4], width: i32, margin: i32) -> (i32, bool) {
     }
 }
 
+/// Whether boxes `a` and `b` touch or lie within 2 pixels of each other.
+fn against(a: &[i32; 4], b: &[i32; 4]) -> bool {
+    a[0] <= b[1] + 2 && b[0] <= a[1] + 2 && a[2] <= b[3] + 2 && b[2] <= a[3] + 2
+}
+
+/// Whether `g`, which would move by `dx`, lines up with window `h`: just
+/// above or below it (within EDGE), inside its span, with the side it would
+/// move to level with the window's.
+fn lined_up(h: &[i32; 4], g: &[i32; 4], dx: i32) -> bool {
+    let gap = (g[2] - h[3]).max(h[2] - g[3]);
+    let side = if dx < 0 { (h[0] - g[0]).abs() } else { (h[1] - g[1]).abs() };
+    (0..=EDGE).contains(&gap) && g[0] >= h[0] - 2 && g[1] <= h[1] + 2 && side <= 2
+}
+
 /// Groups (bounds, first drawn) with their moves: a group inside another
 /// one's bounds moves with it; the others by their own edges. A window
 /// across the screen holds only what is drawn after it (on top of it), so
@@ -471,14 +502,6 @@ fn anchored_groups(items: &[([i32; 4], u64)], width: i32, margin: i32) -> Vec<([
     // edge), or lines up with that window's side (Digimon World 1's name box
     // under its letter window), stays with the window. HUD the window is
     // drawn over keeps its own place.
-    let against = |a: &[i32; 4], b: &[i32; 4]| a[0] <= b[1] + 2 && b[0] <= a[1] + 2 && a[2] <= b[3] + 2 && b[2] <= a[3] + 2;
-    // Lined up: just above or below it (within EDGE), inside its span, with
-    // the side it would move to level with the window's.
-    let lined_up = |h: &[i32; 4], g: &[i32; 4], dx: i32| {
-        let gap = (g[2] - h[3]).max(h[2] - g[3]);
-        let side = if dx < 0 { (h[0] - g[0]).abs() } else { (h[1] - g[1]).abs() };
-        (0..=EDGE).contains(&gap) && g[0] >= h[0] - 2 && g[1] <= h[1] + 2 && side <= 2
-    };
     for i in 0..out.len() {
         let (g, dx, _) = out[i];
         if dx == 0 || held[i].is_some() {
@@ -1432,6 +1455,22 @@ mod tests {
         // HUD at the left edge that the window is drawn over still goes to the edge.
         let g = anchored_groups(&[([12, 307, 33, 125], 2), ([17, 53, 20, 34], 1)], 320, 53);
         assert_eq!(g.iter().find(|(b, _, _)| b[0] == 17).unwrap().1, -53);
+    }
+
+    #[test]
+    fn a_tab_stays_with_its_window_before_there_are_groups() {
+        // Digimon World 1's Player page in the first picture after a save
+        // state load: the window across the screen, then the tab strip above
+        // it right to left, then the "Player" label; no groups yet.
+        let mut c = canvas_for_tests(Vec::new());
+        let seen = Remembered::new();
+        assert_eq!(c.ui_shift([14, 305, 34, 220], false, &seen)[0].unwrap().0, 0);
+        for b in [[26, 30, 16, 32], [22, 26, 16, 32], [15, 22, 16, 32], [24, 84, 20, 32], [23, 83, 19, 31]] {
+            assert_eq!(c.ui_shift(b, false, &seen)[0].unwrap().0, 0, "{b:?}");
+        }
+        // HUD at the left edge drawn before the window still goes to the edge.
+        let mut c = canvas_for_tests(Vec::new());
+        assert_eq!(c.ui_shift([17, 53, 20, 34], false, &seen)[0].unwrap().0, -53);
     }
 
     #[test]
