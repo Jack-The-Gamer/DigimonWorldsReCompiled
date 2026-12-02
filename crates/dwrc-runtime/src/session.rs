@@ -93,6 +93,10 @@ impl Session {
         }
         let mut mod_rt = {
             let mut ctx = dwrc_mods::disc::DiscContext::new(&mut disc);
+            // DW1 Bug Fixes' changes to the disc's files come before the mods'.
+            if cfg.emulation.dw1_bug_fixes {
+                crate::dw1_fixes::fix_disc(&ident.serial, &mut ctx);
+            }
             ModRuntime::build_with_others(game, &ident.serial, &mods, &mut ctx, &mut others)
         };
         drop(others);

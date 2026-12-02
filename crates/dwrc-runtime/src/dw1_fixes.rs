@@ -119,8 +119,39 @@
 //! come back after a reset or after loading a state made without them.
 //! Addresses from dw_decomp's `us` symbols; the executable and the overlay
 //! match it byte for byte.
+//!
+//! **The trading Mojyamon in Freezeland** (all three releases). Three
+//! Mojyamon trade items (`openMojyamonShop`, the script's `CALL_ROUTINE 2`;
+//! each has three trades, triggers 5..13), and after each trade, and on
+//! entering their map, each does one of three dances by how many of his
+//! trades are done (`PLAY_ANIMATION id 29/30/31`, looping). Two bugs:
+//!
+//! * The one on the first Freezeland map (map 134, DG.SCN script 129, Japan
+//!   122; NPC 7) never danced: his script names NPC 5 in all ten of its
+//!   `PLAY_ANIMATION`s, and that map has no NPC 5 (the other two, on map 133,
+//!   are 5 and 6). The fix points them at 7, in the script file on the
+//!   virtual disc (`fix_disc`; the map's script runs its entering section in
+//!   the frame it is read, too soon for a patch in RAM). The script is found
+//!   by what it does (`SET_PSTAT 254 7`, `SET_PSTAT 249 0`, `CALL_ROUTINE 2`):
+//!   SCN/DG.SCN (USA, Japan), SCN/DG0.SCN (Europe, the only one it reads).
+//! * Dances 30 and 31 move him about his spot and back, and every start of
+//!   an animation (`startAnimation`) takes the place he is at as its start.
+//!   Talking to him turns him to the tamer and stands him where the dance had
+//!   taken him, and the trade's (or the talk's) dance then starts from there:
+//!   each talk moved him a little, towards the tamer (12 talks: ~140 units),
+//!   until he stood in a wall or in the way. The fix rewrites
+//!   `scriptNPCStartAnimation` (USA 0x800B78C4, Europe 0x800BC4D8, Japan
+//!   0x800BDA34) in its own words, ending in a jump to `startAnimation`
+//!   instead of a call, which leaves room to put an NPC of type 170 (the
+//!   trading Mojyamon; only their scripts give it animations 29..31) back on
+//!   its map spot (`MAP_DIGIMON_TABLE[i]` x, z at +0xA8/+0xAC) before one of
+//!   those dances starts. Every other NPC and animation is started as before.
+//!   The word a call of `startAnimation` returned to, and the epilogue it
+//!   leads to, stay as shipped, for a state saved in that call.
 
+use dwrc_disc::iso9660::IsoFs;
 use dwrc_disc::PsxExe;
+use dwrc_mods::disc::DiscContext;
 use dwrc_mods::patches::MemoryPatch;
 
 const SERIAL: &str = "SLUS-01032";
@@ -356,6 +387,296 @@ fn hands_patch(serial: &str) -> Option<MemoryPatch> {
     Some(MemoryPatch::always(at + 2 * WRISTS_Z[0] as u32, bytes(&fixed[WRISTS_Z[0]..=WRISTS_Z[1]]), Some((at, bytes(&ARMS_SHIPPED)))))
 }
 
+/// The script file on each release.
+const SCRIPT_FILES: [(&str, &str); 3] = [("SLUS-01032", "SCN/DG.SCN"), ("SLES-02914", "SCN/DG0.SCN"), ("SLPS-01797", "SCN/DG.SCN")];
+
+/// The map 134 trader's script, by what it does: `SET_PSTAT 254 7` (he is
+/// the dialogue's owner), `SET_PSTAT 249 0` (his trades), `CALL_ROUTINE 2`.
+const TRADER_SIGNATURE: [u8; 10] = [0x1E, 0x00, 0xFE, 0x07, 0x1E, 0x00, 0xF9, 0x00, 0x64, 0x02];
+
+/// His dances: `PLAY_ANIMATION` (0x56, a pad byte, the NPC, the animation),
+/// five on entering the map and five after a trade.
+const TRADER_DANCES: usize = 10;
+
+/// Points the map 134 trader's dances at him (see the module notes) in a
+/// script file (a u32 offset per script, then the scripts): whether it held
+/// the shipped script.
+fn fix_trader_script(scn: &mut [u8]) -> bool {
+    let word = |s: &[u8], o: usize| s.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let Some(count) = word(scn, 0).map(|first| first / 4) else { return false };
+    let starts: Vec<usize> = (0..count).filter_map(|i| word(scn, 4 * i)).filter(|&o| o < scn.len()).collect();
+    for &start in &starts {
+        let end = starts.iter().copied().filter(|&o| o > start).min().unwrap_or(scn.len());
+        let script = &scn[start..end];
+        let Some(call) = script.windows(TRADER_SIGNATURE.len()).position(|w| w == TRADER_SIGNATURE) else { continue };
+        // The live script's: the slot also holds an older copy after its end,
+        // never run, left as it is.
+        let dances: Vec<usize> = (0..script.len().saturating_sub(3)).filter(|&i| script[i..i + 3] == [0x56, 0x00, 0x05] && (29..=31).contains(&script[i + 3])).take(TRADER_DANCES).collect();
+        let half = TRADER_DANCES / 2;
+        if dances.len() != TRADER_DANCES || !(dances[half - 1] < call && call < dances[half]) {
+            return false;
+        }
+        for i in dances {
+            scn[start + i + 2] = 7;
+        }
+        return true;
+    }
+    false
+}
+
+/// The disc part of DW1 Bug Fixes, written into the virtual disc before the
+/// mods' changes (a mod editing the same file starts from the fixed one):
+/// how many fixes were made (logged when the release has one and the disc
+/// isn't as expected).
+pub fn fix_disc(serial: &str, ctx: &mut DiscContext) -> usize {
+    let Some(&(_, path)) = SCRIPT_FILES.iter().find(|(s, _)| *s == serial) else { return 0 };
+    let fixed = (|| -> anyhow::Result<bool> {
+        let fs = IsoFs::mount(ctx.disc)?;
+        let entry = fs.find(ctx.disc, path)?.ok_or_else(|| anyhow::anyhow!("{path} missing"))?;
+        let old = fs.read(ctx.disc, &entry)?;
+        let mut new = old.clone();
+        if !fix_trader_script(&mut new) {
+            return Ok(false);
+        }
+        // Only the sectors that changed.
+        let changed: Vec<usize> = (0..new.len()).filter(|&i| new[i] != old[i]).collect();
+        let (first, last) = (changed[0] / 2048, changed[changed.len() - 1] / 2048);
+        ctx.write_data(entry.lba + first as u32, &new[first * 2048..((last + 1) * 2048).min(new.len())], false)?;
+        Ok(true)
+    })();
+    match fixed {
+        Ok(true) => 1,
+        Ok(false) => {
+            log::warn!("{serial}: unexpected {path}; the Freezeland trader's dance fix left out");
+            0
+        }
+        Err(e) => {
+            log::warn!("{serial}: {path}: {e}; the Freezeland trader's dance fix left out");
+            0
+        }
+    }
+}
+
+/// `scriptNPCStartAnimation(u8 scriptId, u8 animId)` on a release, and what
+/// the fixed one uses (see the module notes).
+struct Trader {
+    serial: &'static str,
+    func: u32,
+    /// Its length in words.
+    len: usize,
+    entity_table: u32,
+    npc_entities: u32,
+    digimon_table: u32,
+    start_animation: u32,
+    /// The game's gp, when `MAP_DIGIMON_TABLE` is near it (one word less).
+    gp: Option<u32>,
+    /// Words kept as shipped: the return from `startAnimation` (the word
+    /// after the call's delay slot) up to the epilogue it leads to.
+    keep: &'static [std::ops::Range<usize>],
+    /// Where the loop's step goes (in words).
+    next: usize,
+}
+
+const TRADERS: [Trader; 3] = [
+    Trader {
+        serial: "SLUS-01032",
+        func: 0x800B_78C4,
+        len: 35,
+        entity_table: 0x8012_F344,
+        npc_entities: 0x8015_5828,
+        digimon_table: 0x8013_CB50,
+        start_animation: 0x800C_1A04,
+        gp: Some(0x8013_BB2C),
+        keep: &[23..25, 32..35],
+        next: 25,
+    },
+    Trader {
+        serial: "SLES-02914",
+        func: 0x800B_C4D8,
+        len: 45,
+        entity_table: 0x8013_A4AC,
+        npc_entities: 0x8016_C878,
+        digimon_table: 0x8014_4118,
+        start_animation: 0x800C_8A20,
+        gp: None,
+        keep: &[32..45],
+        next: 24,
+    },
+    Trader {
+        serial: "SLPS-01797",
+        func: 0x800B_DA34,
+        len: 45,
+        entity_table: 0x8013_D7D4,
+        npc_entities: 0x8016_C938,
+        digimon_table: 0x8014_6E3C,
+        start_animation: 0x800C_A258,
+        gp: None,
+        keep: &[32..45],
+        next: 24,
+    },
+];
+
+/// The NPC type of the trading Mojyamon, and his dances.
+const TRADER_TYPE: u16 = 170;
+const TRADER_ANIMS: std::ops::RangeInclusive<u8> = 29..=31;
+
+/// `scriptNPCStartAnimation` as shipped: the USA one, or Europe's and
+/// Japan's (the same code at other addresses).
+fn trader_shipped(t: &Trader) -> Vec<u32> {
+    if t.len == 35 {
+        return vec![
+            0x27BD_FFE8, 0x3C06_8015, 0xAFBF_0010, 0x24C6_5828, 0x0000_3821, 0x1000_0016, 0x2408_0002, 0x3C02_8013, 0x0008_1880, 0x2442_F344, //
+            0x0043_1021, 0x8C42_0000, 0x0000_0000, 0x1440_0003, 0x0000_0000, 0x1000_000A, 0x24C6_0068, 0x90C2_0065, 0x0000_0000, 0x1444_0005, //
+            0x0000_0000, 0x0C03_0681, 0x00C0_2021, 0x1000_0008, 0x8FBF_0010, 0x24C6_0068, 0x20E7_0001, 0x2108_0001, 0x28E1_0008, 0x1420_FFE9, //
+            0x0000_0000, 0x8FBF_0010, 0x0000_0000, 0x03E0_0008, 0x27BD_0018,
+        ];
+    }
+    let (npc, table) = (t.npc_entities, t.entity_table);
+    vec![
+        0x27BD_FFE0, 0xAFBF_0018, 0xAFB1_0014, 0xAFB0_0010, 0xAFA4_0020, 0xAFA5_0024, lui(S0, hi(npc)), addiu(S0, S0, lo(npc)), 0x0000_8821, 0x1000_001A, //
+        0x0000_0000, 0x2222_0002, 0x0002_1880, lui(V0, hi(table)), addiu(V0, V0, lo(table)), 0x0043_1021, 0x8C42_0000, 0x0000_0000, 0x1440_0004, 0x0000_0000, //
+        0x2610_0068, 0x1000_000D, 0x0000_0000, 0x9203_0065, 0x93A2_0020, 0x0000_0000, 0x1462_0007, 0x0000_0000, 0x83A5_0024, 0x0200_2021, //
+        jal(t.start_animation), 0x0000_0000, 0x1000_0006, 0x0000_0000, 0x2610_0068, 0x2231_0001, 0x2A21_0008, 0x1420_FFE5, 0x0000_0000, 0x8FBF_0018, //
+        0x8FB1_0014, 0x8FB0_0010, 0x27BD_0020, 0x03E0_0008, 0x0000_0000,
+    ]
+}
+
+/// The fixed `scriptNPCStartAnimation`, word by word: `None` = kept as shipped.
+///
+/// ```text
+///       a2 = NPC_ENTITIES, t1 = &ENTITY_TABLE[2], t2 = MAP_DIGIMON_TABLE
+///       t3 = t1 + 32, t5 = animId - 29 < 3
+/// loop: if (*t1 && npc->scriptId == scriptId) {
+///           if (npc->type == 170 && t5) npc->posData->location.x, z = t2->posX, posZ
+///           goto startAnimation(npc, animId)        (j, its return is ours)
+///       }
+/// next: t1 += 4, a2 += 0x68, t2 += 0xC4; until t1 == t3; return
+/// ```
+fn trader_fixed(t: &Trader) -> Vec<Option<u32>> {
+    let mut c = vec![lui(A2, hi(t.npc_entities)), addiu(A2, A2, lo(t.npc_entities)), lui(T1, hi(t.entity_table + 8)), addiu(T1, T1, lo(t.entity_table + 8))];
+    match t.gp {
+        Some(gp) => c.push(addiu(T2, GP, (t.digimon_table.wrapping_sub(gp)) as u16)),
+        None => c.extend([lui(T2, hi(t.digimon_table)), addiu(T2, T2, lo(t.digimon_table))]),
+    }
+    c.extend([addiu(T3, T1, 32), addiu(T5, A1, (-(*TRADER_ANIMS.start() as i16)) as u16), sltiu(T5, T5, TRADER_ANIMS.len() as u16)]);
+    let top = c.len();
+    c.extend([lw(V0, 0, T1), lbu(V1, 101, A2)]);
+    let empty = c.len();
+    c.extend([0, lw(V0, 0, A2)]); // beq v0, zero, next; the NPC's type
+    let other = c.len();
+    c.extend([0, lw(V1, 4, A2)]); // bne v1, a0, next; posData
+    c.extend([xori(V0, V0, TRADER_TYPE), sltu(V0, V0, T5)]);
+    let dance = c.len();
+    c.extend([0, lh(V0, 0xA8, T2), lh(T4, 0xAC, T2), sw(V0, 0x78, V1), sw(T4, 0x80, V1)]); // beq v0, zero, call
+    let call = c.len();
+    c.extend([j(t.start_animation), addu(A0, A2, ZERO)]);
+    debug_assert!(c.len() <= t.next && t.keep.iter().all(|r| r.start >= c.len() && (r.end <= t.next || r.start >= t.next + 6)));
+    c[empty] = branch(0x1000_0000, V0, ZERO, empty, t.next);
+    c[other] = branch(0x1400_0000, V1, A0, other, t.next);
+    c[dance] = branch(0x1000_0000, V0, ZERO, dance, call);
+    let step = [addiu(T1, T1, 4), addiu(A2, A2, 0x68), branch(0x1400_0000, T1, T3, t.next + 2, top), addiu(T2, T2, 0xC4), 0x03E0_0008, 0];
+    let mut out: Vec<Option<u32>> = vec![Some(0); t.len];
+    for (i, w) in c.into_iter().enumerate() {
+        out[i] = Some(w);
+    }
+    for (i, w) in step.into_iter().enumerate() {
+        out[t.next + i] = Some(w);
+    }
+    for r in t.keep {
+        for w in &mut out[r.clone()] {
+            *w = None;
+        }
+    }
+    out
+}
+
+/// The trader's spot fix (see the module notes) for this release, written
+/// while the executable is in RAM (the 16 bytes after the function), if the
+/// function is the shipped one.
+fn trader_patches(serial: &str, exe: &PsxExe) -> Vec<MemoryPatch> {
+    let Some(t) = TRADERS.iter().find(|t| t.serial == serial) else { return Vec::new() };
+    let shipped = trader_shipped(t);
+    let guard = exe_bytes(exe, t.func + 4 * t.len as u32, 16).map(|b| (t.func + 4 * t.len as u32, b.to_vec()));
+    if guard.is_none() || shipped.iter().enumerate().any(|(i, &w)| exe_word(exe, t.func + 4 * i as u32) != Some(w)) {
+        log::warn!("{serial}: unexpected executable; the Freezeland trader's spot fix left out");
+        return Vec::new();
+    }
+    let mut runs: Vec<(u32, Vec<u8>)> = Vec::new();
+    for (i, w) in trader_fixed(t).into_iter().enumerate() {
+        let (Some(w), at) = (w, t.func + 4 * i as u32) else { continue };
+        match runs.last_mut() {
+            Some((start, b)) if *start + b.len() as u32 == at => b.extend(w.to_le_bytes()),
+            _ => runs.push((at, w.to_le_bytes().to_vec())),
+        }
+    }
+    runs.into_iter().map(|(at, b)| MemoryPatch::always(at, b, guard.clone())).collect()
+}
+
+// Just enough of an R3000 assembler for the code above.
+const ZERO: u32 = 0;
+const V0: u32 = 2;
+const V1: u32 = 3;
+const A0: u32 = 4;
+const A1: u32 = 5;
+const A2: u32 = 6;
+const T1: u32 = 9;
+const T2: u32 = 10;
+const T3: u32 = 11;
+const T4: u32 = 12;
+const T5: u32 = 13;
+const S0: u32 = 16;
+const GP: u32 = 28;
+
+fn hi(addr: u32) -> u16 {
+    (addr.wrapping_add(0x8000) >> 16) as u16
+}
+fn lo(addr: u32) -> u16 {
+    addr as u16
+}
+fn imm(op: u32, rt: u32, rs: u32, imm: u16) -> u32 {
+    op << 26 | rs << 21 | rt << 16 | imm as u32
+}
+fn lui(rt: u32, v: u16) -> u32 {
+    imm(0x0F, rt, 0, v)
+}
+fn addiu(rt: u32, rs: u32, v: u16) -> u32 {
+    imm(0x09, rt, rs, v)
+}
+fn sltiu(rt: u32, rs: u32, v: u16) -> u32 {
+    imm(0x0B, rt, rs, v)
+}
+fn xori(rt: u32, rs: u32, v: u16) -> u32 {
+    imm(0x0E, rt, rs, v)
+}
+fn lh(rt: u32, off: u16, rs: u32) -> u32 {
+    imm(0x21, rt, rs, off)
+}
+fn lw(rt: u32, off: u16, rs: u32) -> u32 {
+    imm(0x23, rt, rs, off)
+}
+fn lbu(rt: u32, off: u16, rs: u32) -> u32 {
+    imm(0x24, rt, rs, off)
+}
+fn sw(rt: u32, off: u16, rs: u32) -> u32 {
+    imm(0x2B, rt, rs, off)
+}
+fn sltu(rd: u32, rs: u32, rt: u32) -> u32 {
+    rs << 21 | rt << 16 | rd << 11 | 0x2B
+}
+fn addu(rd: u32, rs: u32, rt: u32) -> u32 {
+    rs << 21 | rt << 16 | rd << 11 | 0x21
+}
+fn j(target: u32) -> u32 {
+    0x0800_0000 | (target >> 2 & 0x03FF_FFFF)
+}
+fn jal(target: u32) -> u32 {
+    0x0C00_0000 | (target >> 2 & 0x03FF_FFFF)
+}
+/// `beq`/`bne` (`op`) at word `from` to word `to` of the same function.
+fn branch(op: u32, rs: u32, rt: u32, from: usize, to: usize) -> u32 {
+    op | rs << 21 | rt << 16 | ((to as i32 - from as i32 - 1) as u32 & 0xFFFF)
+}
+
 /// The battle results fix (see the module notes), each part written while
 /// its own shipped bytes are in RAM.
 fn battle_results_patches() -> Vec<MemoryPatch> {
@@ -407,6 +728,7 @@ pub fn supported(serial: &str) -> bool {
 /// only when the executable is the one they were written for (logged).
 pub fn patches(serial: &str, exe: &PsxExe) -> Vec<MemoryPatch> {
     let mut out: Vec<MemoryPatch> = hands_patch(serial).into_iter().collect();
+    out.extend(trader_patches(serial, exe));
     if serial != SERIAL {
         return out;
     }
@@ -468,6 +790,7 @@ mod tests {
         for &(at, old, _) in &NAME_ROWS {
             put(at, &old.to_le_bytes());
         }
+        put(TRADERS[0].func, &words(&trader_shipped(&TRADERS[0])));
         PsxExe {
             pc: 0x800A_0000,
             gp: 0,
@@ -534,14 +857,16 @@ mod tests {
         let exe = usa_exe();
         assert!(supported("SLUS-01032") && supported("SLES-02914") && supported("SLPS-01797") && !supported("SLUS-01193"));
         let p = patches("SLUS-01032", &exe);
-        assert_eq!(p.len(), 1 + 3 + COLUMN_RUNS + SAVE_NAMES + 1 + TITLES.len());
-        // Europe and Japan: the hands only.
+        assert_eq!(p.len(), 1 + TRADER_RUNS + 3 + COLUMN_RUNS + SAVE_NAMES + 1 + TITLES.len());
+        // Europe and Japan: the hands (and the trader with their own executable).
         assert_eq!(patches("SLES-02914", &exe).len(), 1);
         assert!(patches("SLUS-01193", &exe).is_empty());
         // Another build of the executable keeps its jukebox (the battle
         // results fix checks the battle overlay in RAM instead).
         let mut other = usa_exe();
         other.text[(PAD_WITH_SPACES - other.load_addr) as usize] ^= 1;
+        assert_eq!(patches("SLUS-01032", &other).len(), 1 + TRADER_RUNS + 3 + COLUMN_RUNS + SAVE_NAMES);
+        other.text[(TRADERS[0].func + 8 - other.load_addr) as usize] ^= 1;
         assert_eq!(patches("SLUS-01032", &other).len(), 1 + 3 + COLUMN_RUNS + SAVE_NAMES);
 
         // The patches wait for the executable to be in RAM, then write.
@@ -586,6 +911,172 @@ mod tests {
         // The wrists in the file: bone 6's and bone 9's z rotation.
         assert_eq!(ARMS_POSE + 2 * WRISTS_Z[0] as u32, 0x3BB2);
         assert_eq!(ARMS_POSE + 2 * WRISTS_Z[1] as u32, 0x3BD6);
+    }
+
+    /// The USA trader fix's runs of words: the code up to the kept return,
+    /// the loop's step after it.
+    const TRADER_RUNS: usize = 2;
+
+    #[test]
+    fn the_map_134_trader_dances_himself() {
+        // A script file of three scripts; the second is the trader's: five
+        // dances, the trade, five dances, then an older copy after its end.
+        let dance = |a: u8| [0x56, 0x00, 0x05, a];
+        let mut trader = vec![0x19, 0x00];
+        for a in [29, 30, 30, 30, 31] {
+            trader.extend(dance(a));
+        }
+        trader.extend(TRADER_SIGNATURE);
+        for a in [29, 30, 30, 30, 31] {
+            trader.extend([0x19, 0x00]);
+            trader.extend(dance(a));
+        }
+        trader.extend([0xFE, 0xFF]);
+        let live = trader.len();
+        let stale = trader.clone();
+        trader.extend(&stale);
+        let other = [0x56, 0x00, 0x05, 0x1D, 0xFF].to_vec(); // NPC 5 elsewhere is left alone
+        let mut scn = Vec::new();
+        for o in [12, 12 + other.len(), 12 + other.len() + trader.len()] {
+            scn.extend((o as u32).to_le_bytes());
+        }
+        scn.extend(&other);
+        scn.extend(&trader);
+        scn.extend(&other);
+        let shipped = scn.clone();
+        assert!(fix_trader_script(&mut scn));
+        let changed: Vec<usize> = (0..scn.len()).filter(|&i| scn[i] != shipped[i]).collect();
+        assert_eq!(changed.len(), TRADER_DANCES);
+        let start = 12 + other.len();
+        assert!(changed.iter().all(|&i| scn[i] == 7 && shipped[i] == 5 && i >= start && i < start + live));
+        // Not as shipped: left alone.
+        let mut odd = shipped.clone();
+        odd[start + 4] = 0x57;
+        let before = odd.clone();
+        assert!(!fix_trader_script(&mut odd));
+        assert_eq!(odd, before);
+        assert!(!fix_trader_script(&mut [0u8; 3]));
+    }
+
+    const STUB_A0: u32 = 0x7F00; // where the stub startAnimation writes its arguments
+    const HOME: [(i16, i16); 4] = [(100, -200), (2012, -3381), (392, -2355), (733, -1881)];
+
+    /// A console with four NPCs (slot 0 not on the map, 1: Mojyamon 5, 2: a
+    /// type 57 as 6, 3: Mojyamon 7), each off its spot, a stub
+    /// `startAnimation`, and `scriptNPCStartAnimation` as shipped or fixed.
+    fn npc_console(t: &Trader, fixed: bool) -> Psx {
+        let bios = vec![0u8; 512 * 1024];
+        let mut psx = Psx::new(&bios, VideoStandard::Ntsc);
+        for (i, w) in trader_shipped(t).iter().enumerate() {
+            psx.bus.poke32(t.func + 4 * i as u32, *w);
+        }
+        if fixed {
+            for (i, w) in trader_fixed(t).iter().enumerate() {
+                if let Some(w) = w {
+                    psx.bus.poke32(t.func + 4 * i as u32, *w);
+                }
+            }
+        }
+        for (i, w) in [sw(A0, STUB_A0 as u16, ZERO), sw(A1, STUB_A0 as u16 + 4, ZERO), 0x03E0_0008, 0].iter().enumerate() {
+            psx.bus.poke32(t.start_animation + 4 * i as u32, *w);
+        }
+        for (slot, (ty, id)) in [(170u32, 5u8), (170, 5), (57, 6), (170, 7)].into_iter().enumerate() {
+            let npc = t.npc_entities + 0x68 * slot as u32;
+            let pos = 0x8018_0000 + 0x100 * slot as u32;
+            psx.bus.poke32(t.entity_table + 8 + 4 * slot as u32, if slot == 0 { 0 } else { npc });
+            psx.bus.poke32(npc, ty);
+            psx.bus.poke32(npc + 4, pos);
+            psx.bus.poke8(npc + 101, id);
+            let (x, z) = HOME[slot];
+            psx.bus.poke16(t.digimon_table + 0xC4 * slot as u32 + 0xA8, x as u16);
+            psx.bus.poke16(t.digimon_table + 0xC4 * slot as u32 + 0xAC, z as u16);
+            psx.bus.poke32(pos + 0x78, (x as i32 + 40) as u32);
+            psx.bus.poke32(pos + 0x7C, 7);
+            psx.bus.poke32(pos + 0x80, (z as i32 - 30) as u32);
+        }
+        psx.cpu.set_reg(GP as usize, 0x8013_BB2C);
+        psx.cpu.set_reg(29, 0x801F_FF00);
+        psx
+    }
+
+    /// Runs `pc` until it returns to `ret` (at most 2000 instructions).
+    fn run_to(psx: &mut Psx, pc: u32, ret: u32) {
+        psx.cpu.set_pc(pc);
+        let mut steps = 0;
+        while psx.cpu.pc != ret {
+            psx.cpu.step(&mut psx.bus);
+            steps += 1;
+            assert!(steps < 2000, "runs away at {:#x}", psx.cpu.pc);
+        }
+    }
+
+    /// `scriptNPCStartAnimation(id, anim)`: the NPC startAnimation got (0 =
+    /// none), the animation, and every NPC's x, y, z after it.
+    fn start(t: &Trader, fixed: bool, id: u32, anim: u32) -> (u32, u32, Vec<(i32, i32, i32)>) {
+        const RET: u32 = 0x8000_1000;
+        let mut psx = npc_console(t, fixed);
+        psx.cpu.set_reg(4, id);
+        psx.cpu.set_reg(5, anim);
+        psx.cpu.set_reg(31, RET);
+        run_to(&mut psx, t.func, RET);
+        assert_eq!(psx.cpu.reg(29), 0x801F_FF00);
+        let spots = (0..4).map(|s| 0x8018_0000 + 0x100 * s).map(|p| (psx.bus.peek32(p + 0x78) as i32, psx.bus.peek32(p + 0x7C) as i32, psx.bus.peek32(p + 0x80) as i32)).collect();
+        (psx.bus.peek32(STUB_A0), psx.bus.peek32(STUB_A0 + 4) & 0xFF, spots)
+    }
+
+    #[test]
+    fn the_traders_dances_start_on_their_spot() {
+        for t in &TRADERS {
+            assert_eq!(trader_fixed(t).len(), t.len);
+            let npc = |slot: u32| t.npc_entities + 0x68 * slot;
+            for (id, anim) in [(5, 29), (5, 30), (5, 31), (5, 0), (5, 28), (5, 32), (6, 30), (7, 31), (7, 2), (9, 30), (0, 0)] {
+                let (old_npc, old_anim, old_spots) = start(t, false, id, anim);
+                let (new_npc, new_anim, new_spots) = start(t, true, id, anim);
+                // The same NPC started on the same animation, as shipped...
+                assert_eq!((new_npc, new_anim), (old_npc, old_anim), "{} {id} {anim}", t.serial);
+                let want = match id {
+                    5 => npc(1),
+                    6 => npc(2),
+                    7 => npc(3),
+                    _ => 0,
+                };
+                assert_eq!(new_npc, want, "{} {id} {anim}", t.serial);
+                // ...and a trader starting a dance is back on his spot first.
+                for slot in 0..4 {
+                    let (x, z) = HOME[slot];
+                    let dance = new_npc == npc(slot as u32) && slot != 2 && (29..=31).contains(&anim);
+                    let off = (x as i32 + 40, 7, z as i32 - 30);
+                    assert_eq!(old_spots[slot], off);
+                    assert_eq!(new_spots[slot], if dance { (x as i32, 7, z as i32) } else { off }, "{} {id} {anim} slot {slot}", t.serial);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_saved_in_startanimation_still_returns() {
+        // A state saved inside the shipped function's call of startAnimation
+        // returns to the kept word after the call, which leads to the shipped
+        // epilogue: the caller's ra, sp and saved registers come back.
+        const CALLER: u32 = 0x8000_2000;
+        for t in &TRADERS {
+            let mut psx = npc_console(t, true);
+            let sp = 0x801F_FF00 - if t.len == 35 { 24 } else { 32 };
+            psx.cpu.set_reg(29, sp);
+            let ra_at = if t.len == 35 { 16 } else { 24 };
+            psx.bus.poke32(sp + ra_at, CALLER);
+            if t.len != 35 {
+                psx.bus.poke32(sp + 16, 0x1111_1111);
+                psx.bus.poke32(sp + 20, 0x2222_2222);
+            }
+            let landing = t.keep[0].start;
+            assert_eq!(trader_shipped(t)[landing - 2], jal(t.start_animation));
+            run_to(&mut psx, t.func + 4 * landing as u32, CALLER);
+            assert_eq!(psx.cpu.reg(29), 0x801F_FF00, "{}", t.serial);
+            if t.len != 35 {
+                assert_eq!((psx.cpu.reg(16), psx.cpu.reg(17)), (0x1111_1111, 0x2222_2222));
+            }
+        }
     }
 
     /// The save names fix: `_strncpy`, the three label lengths and the four name rows.

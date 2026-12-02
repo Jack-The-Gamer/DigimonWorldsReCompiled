@@ -136,6 +136,10 @@ fn run(args: &[String]) -> Result<()> {
     }
     let mut mod_rt = {
         let mut ctx = dwrc_mods::disc::DiscContext::new(&mut disc);
+        // --dw1-fixes: its changes to the disc's files, before the mods'.
+        if flag(args, "--dw1-fixes") {
+            dwrc_runtime::dw1_fixes::fix_disc(&ident.serial, &mut ctx);
+        }
         dwrc_mods::ModRuntime::build_with_others(ident.game, &ident.serial, &enabled, &mut ctx, &mut others)
     };
     drop(others);
