@@ -119,7 +119,10 @@ fn gcd(a: u32, b: u32) -> u32 {
 /// bank lists) and window labels ("MENU", "PRICE", tabs), UI when flat and
 /// bigger than 8×8: the windows' corners on row 492 are 5×5 pieces, which
 /// follow their window as frame pieces. Items lying in the field use the
-/// same icons; a hook marks those as scene (`install_item_sprites`). Its
+/// same icons; a hook marks those as scene (`install_item_sprites`). Rows
+/// 240-255 of page 5 are the page's own empty bottom right, where nothing of
+/// the game's has a palette: DW1 Expanded Roster's new items put their icons'
+/// palettes there (x 352), so they count as UI the same way. Its
 /// windows are untextured (a battle command window spans the screen, so what
 /// it covers stays with it).
 pub fn ui_rules(game: GameId) -> Option<UiRules> {
@@ -155,7 +158,7 @@ pub fn ui_rules(game: GameId) -> Option<UiRules> {
         GameId::Dw1 => Some(UiRules {
             // Page 30 row 482 is the battle's "PUSH" sign (field, tournament and Vs battles) and, semi-transparent,
             // the yellow rings around a stunned Digimon (ETCHI/MAHI.TMD), which touch the HUD up close.
-            pages: vec![(Some(30), 491, 499, 0, false, 0), (Some(30), 482, 482, 0, true, 0), (Some(5), 496, 511, 0, true, 0), (Some(31), 496, 498, 0, false, 0), (Some(27), 0, 511, 0, false, 0), (Some(5), 488, 495, 0, true, 8)],
+            pages: vec![(Some(30), 491, 499, 0, false, 0), (Some(30), 482, 482, 0, true, 0), (Some(5), 496, 511, 0, true, 0), (Some(31), 496, 498, 0, false, 0), (Some(27), 0, 511, 0, false, 0), (Some(5), 488, 495, 0, true, 8), (Some(5), 240, 255, 0, true, 8)],
             opaque: vec![(30, 482, 482)],
             placed: vec![(31, 498, 498, dw1_charge_meters())],
             untextured: true,
