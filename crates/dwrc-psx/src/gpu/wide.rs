@@ -674,12 +674,16 @@ pub struct Beside {
 }
 
 /// A backdrop a game tiles behind a screen, repeating every `period` pixels
-/// across: sprites of exactly `size` (width, height) on texture page `page`
-/// with a CLUT row in `rows`. The game draws only as many tiles as its 4:3
-/// screen needs (Digimon World 2003's item screens: nine columns of 48×48
-/// tiles that scroll, so the left or right strip is bare half the time).
-/// With widescreen on, each tile is drawn again a period (and two) to each
-/// side, into the strips only: the picture between them stays the console's.
+/// across: sprites, or screen-aligned quads, of exactly `size` (width,
+/// height) on texture page `page` with a CLUT row in `rows`. The game draws
+/// only as many tiles as its 4:3 screen needs (Digimon World 2003's item
+/// screens: nine columns of 48×48 tiles that scroll, so the left or right
+/// strip is bare half the time; Digimon World 1's fog: two layers of 2×2
+/// screen-sized quads, each scrolling its own way). With widescreen on, each
+/// tile is drawn again a period (and two) to each side, into the strips
+/// only: the picture between them stays the console's. A copy that would
+/// reach into the area is left out: the game draws a tile there itself, and
+/// a semi-transparent one (the fog) must not be blended twice in a strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Backdrop {
     pub page: u8,
@@ -758,16 +762,16 @@ impl Gpu {
         self.backdrops.clone()
     }
 
-    /// How far to draw a sprite again beside itself, if it is a tile of a
-    /// backdrop (see `Backdrop`): ± one period, and two when the strips are
-    /// wider than a period.
-    pub(super) fn backdrop_copies(&self, clut: u32, size: (i32, i32)) -> Vec<i32> {
+    /// How far to draw a tile covering columns `x0..=x1` (VRAM) again beside
+    /// itself, if it is a tile of a backdrop (see `Backdrop`): ± one period,
+    /// and two when the strips are wider than a period; never onto the area.
+    pub(super) fn backdrop_copies(&self, clut: u32, size: (i32, i32), x0: i32, x1: i32) -> Vec<i32> {
         let Some(w) = self.wide.as_ref() else { return Vec::new() };
         let (page, row) = ((self.texpage & 0x1F) as u8, ((clut >> 6) & 0x1FF) as u16);
         let Some(b) = self.backdrops.iter().find(|b| b.page == page && row >= b.rows.0 && row <= b.rows.1 && b.size == size) else { return Vec::new() };
         let m = margin((self.draw_x2 - self.draw_x1 + 1).max(0) as u32, w.num, w.den) as i32;
         let reps = (m + b.period - 1) / b.period.max(1);
-        (1..=reps.max(1)).flat_map(|k| [-k * b.period, k * b.period]).collect()
+        (1..=reps.max(1)).flat_map(|k| [-k * b.period, k * b.period]).filter(|d| x1 + d < self.draw_x1 || x0 + d > self.draw_x2).collect()
     }
 
     /// Forgets what the canvases hold (after a save state load or a reset).
@@ -1530,6 +1534,36 @@ mod tests {
         assert!(r[9..25].iter().all(|&p| p == 0) && r[41..53].iter().all(|&p| p == 0), "{:?}", &r[..53]);
         // The area itself is the console's: only the tile at x 4.
         assert!(gpu.vram[12 * VRAM_W + 36..][..16].iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn a_layer_of_quads_is_repeated_into_the_strips_once() {
+        let mut gpu = Gpu::new(crate::VideoStandard::Ntsc);
+        gpu.set_widescreen(Some((4, 3)));
+        gpu.set_widescreen_backdrops(vec![Backdrop { page: 16, rows: (480, 480), size: (320, 240), period: 320 }]);
+        for v in [0xE300_0000, 0xE400_0000 | 239 << 10 | 319, 0xE500_0000] {
+            gpu.gp0(v);
+        }
+        // A 15-bit semi-transparent texture at VRAM (0, 256) of one colour, drawn additive (B+F)
+        // in two screen-sized quads side by side from x -300 (as Digimon World 1's fog).
+        for y in 256..512 {
+            gpu.vram[y * VRAM_W..][..256].fill(0x8008);
+        }
+        let xy = |x: i32, y: i32| (y as u32) << 16 | (x as u32 & 0x7FF);
+        for x in [-300, 20] {
+            let tp = (2 << 7 | 1 << 5 | 1 << 4) << 16;
+            for v in [0x2E80_8080, xy(x, 0), 480 << 22, xy(x + 320, 0), tp | 255, xy(x, 240), 239 << 8, xy(x + 320, 240), tp | 239 << 8 | 255] {
+                gpu.gp0(v);
+            }
+        }
+        let (_, row) = gpu.wide_row(0, 0, 320, 53).unwrap();
+        let r = row(12);
+        // The left strip is the first quad's own; the right one is the second quad's to x 339 and
+        // its copy a period on from 340. Each blended once: the second quad's copy a period to the
+        // left would land on the first quad, and the first's to the right on the second.
+        assert!(r[..53].iter().all(|&p| p & 0x7FFF == 0x0008), "{:?}", &r[..53]);
+        let right = &r[53 + 320..];
+        assert!(right.iter().all(|&p| p & 0x7FFF == 0x0008), "{:?}", right);
     }
 
     #[test]

@@ -185,9 +185,14 @@ fn dw1_charge_meters() -> Vec<[i32; 4]> {
 /// The backdrops a game tiles behind its screens with only as many tiles as
 /// its 4:3 picture needs (see `Backdrop`): Digimon World 2003's item and
 /// equipment screens scroll nine columns of 48×48 tiles (page 27, CLUT rows
-/// 502-503) whose pictures repeat every second column.
+/// 502-503) whose pictures repeat every second column. Digimon World 1's
+/// fog is two layers drawn over the field, each 2×2
+/// semi-transparent quads of 320×240 (page 11, CLUT row 486; one adds, the
+/// other adds a quarter) scrolling their own way, so where a layer's two
+/// columns meet the 4:3 picture's edge, the strip beyond had none of it.
 pub fn backdrops(game: GameId) -> Vec<Backdrop> {
     match game {
+        GameId::Dw1 => vec![Backdrop { page: 11, rows: (486, 486), size: (320, 240), period: 320 }],
         GameId::Dw3 => vec![Backdrop { page: 27, rows: (502, 503), size: (48, 48), period: 96 }],
         _ => Vec::new(),
     }

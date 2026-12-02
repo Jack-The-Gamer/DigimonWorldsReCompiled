@@ -277,6 +277,31 @@ impl Gpu {
                 self.swap_vram(b.rect, &mut b.texels);
             }
         }
+        // A screen-aligned quad that is a tile of a backdrop (Digimon World 1's
+        // fog): again a period to each side, in the strips only (as sprites, in `draw_rect`).
+        let aligned = quad && drawn.iter().filter(|v| v.x == xmin).count() == 2 && drawn.iter().filter(|v| v.x == xmax).count() == 2;
+        if textured && aligned && self.wide.is_some() {
+            let traced = self.trace.as_ref().and_then(|t| t.last()).map(|p| (p.shift, p.ui));
+            for dx in self.backdrop_copies(clut, (xmax - xmin, ymax - ymin), xmin, xmax - 1) {
+                if self.side_begin(xmin + dx, xmax + dx - 1, ymin, ymax - 1, false, false, semi).is_none() {
+                    continue;
+                }
+                let (x1, x2) = self.side.as_ref().map(|s| (s.x1, s.x2)).unwrap();
+                let mut v = drawn;
+                for p in v.iter_mut() {
+                    p.x += dx;
+                }
+                for clip in [(i32::MIN / 2, x1 - 1), (x2 + 1, i32::MAX / 2)] {
+                    self.side_clip(Some(clip));
+                    self.draw_triangle([v[0], v[1], v[2]], &prim);
+                    self.draw_triangle([v[1], v[2], v[3]], &prim);
+                }
+                self.side_end();
+            }
+            if let (Some((shift, ui)), Some(p)) = (traced, self.trace.as_mut().and_then(|t| t.last_mut())) {
+                (p.shift, p.ui) = (shift, ui);
+            }
+        }
     }
 
     fn calc_deltas(a: &Vertex, b: &Vertex, c: &Vertex, prim: &Prim) -> Option<Deltas> {
@@ -629,7 +654,7 @@ impl Gpu {
         if textured && self.wide.is_some() {
             // (The copies go through `side_begin`, which notes its move on the traced primitive: keep the tile's.)
             let traced = self.trace.as_ref().and_then(|t| t.last()).map(|p| (p.shift, p.ui));
-            for dx in self.backdrop_copies(clut, (w, h)) {
+            for dx in self.backdrop_copies(clut, (w, h), x0, x0 + w - 1) {
                 let x0 = x0 + dx;
                 if self.side_begin(x0, x0 + w - 1, y0, y0 + h - 1, false, false, semi).is_none() {
                     continue;
