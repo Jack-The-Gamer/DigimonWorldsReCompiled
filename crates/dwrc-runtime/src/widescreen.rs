@@ -190,9 +190,16 @@ fn dw1_charge_meters() -> Vec<[i32; 4]> {
 /// semi-transparent quads of 320×240 (page 11, CLUT row 486; one adds, the
 /// other adds a quarter) scrolling their own way, so where a layer's two
 /// columns meet the 4:3 picture's edge, the strip beyond had none of it.
+/// Its ice attacks (Coelamon's, SLUS-01032) lay a grid of 32×32 additive
+/// quads over the screen (page 25, CLUT row 506; each a random piece of the
+/// ice, eleven columns from about x -27, shaking sideways), which stopped
+/// some 30 px short of each side.
 pub fn backdrops(game: GameId) -> Vec<Backdrop> {
     match game {
-        GameId::Dw1 => vec![Backdrop { page: 11, rows: (486, 486), size: (320, 240), period: 320 }],
+        GameId::Dw1 => vec![
+            Backdrop { page: 11, rows: (486, 486), size: (320, 240), period: 320 },
+            Backdrop { page: 25, rows: (506, 506), size: (32, 32), period: 32 },
+        ],
         GameId::Dw3 => vec![Backdrop { page: 27, rows: (502, 503), size: (48, 48), period: 96 }],
         _ => Vec::new(),
     }
