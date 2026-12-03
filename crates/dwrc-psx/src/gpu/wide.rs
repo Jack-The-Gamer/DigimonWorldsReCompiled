@@ -248,9 +248,10 @@ impl Canvas {
             .or_else(|| holder().filter(|(g, _, s)| s.is_some() || !under(g)).map(|(_, dx, s)| (*dx, *s)))
             // A piece no group holds yet on a window drawn before it in this
             // picture (a window just opened: its contents go with it, not by
-            // their own place; Digimon World 1's item list beside the left edge).
+            // their own place; Digimon World 1's item list beside the left edge),
+            // or starting on it and reaching past it (a text strip, see `group_members`).
             .or_else(|| {
-                let holds = |g: &[i32; 4]| g[0] - 2 <= b[0] && b[1] <= g[1] + 2 && g[2] - 2 <= b[2] && b[3] <= g[3] + 2;
+                let holds = |g: &[i32; 4]| g[0] - 2 <= b[0] && b[1] <= g[1] + 2 && g[2] - 2 <= b[2] && b[3] <= g[3] + 2 || starts_in(b, *g);
                 self.drawn.iter().rev().find(|(g, _)| *g != b && is_window(g) && holds(g)).map(|&(_, dx)| (dx, None))
             })
             // A piece seen before, in pictures since forgotten (the field HUD
@@ -392,6 +393,15 @@ fn on(p: [i32; 4], q: [i32; 4]) -> bool {
     let area = |b: [i32; 4]| (b[1] - b[0] + 1) as i64 * (b[3] - b[2] + 1) as i64;
     let common = (p[1].min(q[1]) - p[0].max(q[0]) + 1).max(0) as i64 * (p[3].min(q[3]) - p[2].max(q[2]) + 1).max(0) as i64;
     area(q) > area(p) && 4 * common >= 3 * area(p)
+}
+
+/// Whether `p` starts inside window `w` (at least 16×16, and at least half as
+/// wide and as high as `p`; its top-left corner inside) and reaches past its
+/// right or bottom side: a text strip laid out from where its text starts on
+/// the window, wider than the window (not a window drawn over a HUD icon).
+fn starts_in(p: [i32; 4], w: [i32; 4]) -> bool {
+    let big = w[1] - w[0] >= 15 && w[3] - w[2] >= 15 && 2 * (w[1] - w[0] + 1) >= p[1] - p[0] + 1 && 2 * (w[3] - w[2] + 1) >= p[3] - p[2] + 1;
+    big && p != w && p[0] > w[0] && p[0] < w[1] && p[2] > w[2] && p[2] < w[3] && (p[1] > w[1] || p[3] > w[3])
 }
 
 /// A window in the middle of the screen: at least 64×32, centred, and near
@@ -558,8 +568,22 @@ fn group_boxes(items: &[([i32; 4], u64)], width: i32) -> Vec<([i32; 4], u64)> {
 
 /// The groups (see `group_boxes`), and for each box which one it is in.
 fn group_members(items: &[([i32; 4], u64)], width: i32) -> (Vec<([i32; 4], u64)>, Vec<usize>) {
-    let boxes: Vec<[i32; 4]> = items.iter().map(|(b, _)| *b).collect();
-    let n = boxes.len();
+    let n = items.len();
+    // A piece drawn right after a window, starting in it and reaching past it,
+    // counts as the part of it on the window, which then holds it: Digimon
+    // World 1 lays text out in strips 240 wide from where it starts, and the
+    // training results' message box (76..243) is narrower, so its strip
+    // (82..322) took the box to the right edge with it.
+    let boxes: Vec<[i32; 4]> = (0..n)
+        .map(|i| {
+            let p = items[i].0;
+            let window = (0..n).filter(|&w| items[w].1 < items[i].1 && items[i].1 - items[w].1 <= RUN && starts_in(p, items[w].0)).max_by_key(|&w| items[w].1);
+            window.map_or(p, |w| {
+                let q = items[w].0;
+                [p[0], p[1].min(q[1]), p[2], p[3].min(q[3])]
+            })
+        })
+        .collect();
     // Boxes that can hold others (windows, panels), for `covered` below.
     let holders: Vec<usize> = (0..n).filter(|&i| boxes[i][1] - boxes[i][0] >= 15 && boxes[i][3] - boxes[i][2] >= 15).collect();
     // Windows in the middle of the screen drawn over part of a smaller piece
@@ -1445,6 +1469,18 @@ mod tests {
         let g = anchored_groups(&[([13, 109, 24, 82], 1), ([112, 208, 24, 82], 2)], 320, 53);
         let dx = |x: i32| g.iter().find(|(b, _, _)| b[0] == x).unwrap().1;
         assert_eq!((dx(13), dx(112)), (-53, 0));
+    }
+
+    #[test]
+    fn a_text_strip_wider_than_its_box_stays_with_it() {
+        // Digimon World 1's training results (traced): the message box in the
+        // middle, and its text strip, 240 wide from the text's start, drawn
+        // right after it, reaching past the box and the screen's right edge.
+        let items = [([76, 243, 141, 185], 1), ([82, 322, 144, 192], 2)];
+        let (groups, of) = group_members(&items, 320);
+        let g = anchored_groups(&groups, 320, 53);
+        let dx = |k: usize| g.iter().find(|(b, _, _)| *b == groups[of[k]].0).unwrap().1;
+        assert_eq!((dx(0), dx(1)), (0, 0), "{g:?}");
     }
 
     #[test]
