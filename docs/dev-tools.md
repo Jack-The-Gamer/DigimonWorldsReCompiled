@@ -31,7 +31,7 @@ Build with `cargo build --release -p dwrc-cli`; the tool is `target/release/dwrc
 | `--tty` | echo the BIOS/game debug console |
 | `--card1 FILE.mcd` / `--card2` | use (and afterwards save, also after `--serve`) memory card images |
 | `--pal60` | run Digimon World 2003 (Europe) in its own 60 Hz mode, as the launcher does by default |
-| `--dw1-fixes` | DW1 Bug Fixes (Digimon World (USA): the jukebox crash, the battle results freeze at 700/800/900/999 Brains, text columns clearing pieces of the map, old names' ends in the save list and its cut Digimon names; all releases: the tamer's hands on the Player page, the Freezeland trading Mojyamon's dances), as the launcher does by default |
+| `--dw1-fixes` | DW1 Bug Fixes (Digimon World (USA): the jukebox crash, the battle results freeze at 700/800/900/999 Brains, text columns clearing pieces of the map, old names' ends in the save list and its cut Digimon names; all releases: the tamer's hand drawn behind his sleeve on the Player page, the Freezeland trading Mojyamon's dances), as the launcher does by default |
 | `--widescreen 16:9\|16:10\|21:9` | widescreen side strips (pictures from `--shots` and `shot` come out wider, e.g. 426×240); add `--widescreen-ui` for Widescreen UI |
 | `--states DIR` | where save states go (made by mods or the `--serve` commands); default: a folder in the temp directory |
 | `--trace-bios` | list the BIOS functions the game calls (table, number, count, first frame), also after `--serve`: run the same commands with and without the action you are curious about (saving, say) and compare |

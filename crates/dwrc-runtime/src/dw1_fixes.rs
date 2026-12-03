@@ -65,22 +65,34 @@
 //! cut off at the end of the text area, and for the bank's column at the end of
 //! its half. Japan and Europe have no such codes.
 //!
-//! **The tamer's hands apart from his sleeves** (all three releases). The
-//! Player page of the Triangle menu shows the tamer big, in the first pose of
-//! his standing animation (`renderDigiviceEntity`: `startAnimation(entity, 0)`
-//! and one tick, every frame). In that pose each wrist is turned by -248
-//! (-22°, of 4096) about its z axis, so the hand nearest the camera sits
-//! beside its open cuff instead of coming out of it: it looks cut off from the
-//! arm. The pose is the same, mirrored, for both arms, in the model file
-//! `CHDAT/MMD0/BOYS.MMD` (the same on all three discs), which the game reads
-//! whole into `TAMER_MODEL_BUFFER` (USA 0x801A1398, Europe 0x801B83E8, Japan
-//! 0x801B84A8): its animation table at +0x3AD0, the standing animation at
-//! +0x3B70 (frame count, then rotation and location of bones 1..16, three
-//! halfwords each; bone 6 holds the right hand on screen, bone 9 the left,
-//! after the arms' 4, 5 and 7, 8). The fix turns both wrists to 0 there. The
-//! animation moves each bone by steps from its first pose, so in the field the
-//! wrists stay that much straighter while he stands; nothing else uses the
-//! pose. Written while the two arms' first pose is as shipped.
+//! **Hands drawn behind their sleeves in the menus** (all three releases).
+//! The Player page shows the tamer big (and the Digimon page the partner),
+//! drawn by `renderDigiviceEntity` (USA 0x800BEEBC, Europe 0x800C5354, Japan
+//! 0x800C6A90) into an ordering table of its own: 512 entries (`length` 9),
+//! filled with `GsSortObject4J(obj, ot, 5, ...)`. A polygon's place is its
+//! `AVSZ3/4` (ZSF3 0x155, ZSF4 0x100: average depth / 4) >> 5, so each bucket
+//! is 128 units deep; the field sorts the same models with shift 2, 16 units.
+//! That coarse, the open end of the tamer's left sleeve (on the right of the
+//! picture) is drawn over the back of his hand, which looks cut off from the
+//! arm. Shifts 5, 4 and 3 all show it, 2 (the field's) and finer don't. The
+//! two tables lie in `TEXTURE_BUFFER` 0x2000 bytes apart (0x80088828 and
+//! 0x8008A828 on all three releases), room for 2048 entries each: the fix
+//! makes them that long (`li 9` → `li 11`, both stores) and sorts with shift
+//! 2, which holds depths up to 32767 (the menu camera stands 3500 units from
+//! the origin and every Digimon's `RAISE_DATA` view spot lies between them).
+//! Nothing else is kept there while the menus draw models (script arrays
+//! start at the tables' own headers; Battle Mode's list and the card
+//! directory lie past 0x80088800 + 0x4800). Pulling the whole hand nearer
+//! instead doesn't work: its wrist, meant to stay inside the sleeve, then
+//! shows over the jacket.
+//!
+//! 1.13.3 turned the tamer's wrists straight in the standing pose instead
+//! (`CHDAT/MMD0/BOYS.MMD`, read whole into `TAMER_MODEL_BUFFER`: USA
+//! 0x801A1398, Europe 0x801B83E8, Japan 0x801B84A8; standing pose at +0x3B70,
+//! wrists' z rotation -248 at +0x3BB2 and +0x3BD6), which left the left hand
+//! behind its sleeve and pulled the right one out of his. A save state keeps
+//! that pose until the model is read again, so the shipped one is written
+//! back wherever the arms hold 1.13.3's.
 //!
 //! **The end of an older, longer name left in a save's names** (Digimon
 //! World (USA)). The memory card list shows each save's tamer and Digimon
@@ -352,6 +364,49 @@ fn save_name_patches(exe: &PsxExe, cond: &Option<(u32, Vec<u8>)>) -> Vec<MemoryP
     out
 }
 
+/// The menus' model sort (see the module notes) on each release:
+/// `renderDigiviceEntity`, the table length's `li` words (shipped 9) and the
+/// sort's shift `li a2, 5`, with their registers.
+struct MenuSort {
+    serial: &'static str,
+    function: u32,
+    lengths: &'static [u32],
+    length_reg: u32,
+    shift: u32,
+}
+
+const MENU_SORTS: [MenuSort; 3] = [
+    MenuSort { serial: "SLUS-01032", function: 0x800B_EEBC, lengths: &[0x800B_EEE8], length_reg: 4, shift: 0x800B_F114 },
+    MenuSort { serial: "SLES-02914", function: 0x800C_5354, lengths: &[0x800C_5370, 0x800C_5390], length_reg: 3, shift: 0x800C_5674 },
+    MenuSort { serial: "SLPS-01797", function: 0x800C_6A90, lengths: &[0x800C_6AAC, 0x800C_6ACC], length_reg: 3, shift: 0x800C_6DC0 },
+];
+
+/// `addiu <reg>, zero, <v>`.
+const fn li(reg: u32, v: u32) -> u32 {
+    0x2400_0000 | reg << 16 | v
+}
+
+/// The menus' tables: 2048 entries, depth / 16 (as the field sorts).
+const MENU_SORT_LENGTH: (u32, u32) = (9, 11);
+const MENU_SORT_SHIFT: (u32, u32) = (5, 2);
+
+/// The finer menu sort, written while the executable is in RAM (the
+/// function's first words), if the executable is the shipped one.
+fn menu_sort_patches(serial: &str, exe: &PsxExe) -> Vec<MemoryPatch> {
+    let Some(m) = MENU_SORTS.iter().find(|m| m.serial == serial) else {
+        return Vec::new();
+    };
+    let lengths_ok = m.lengths.iter().all(|&at| exe_word(exe, at) == Some(li(m.length_reg, MENU_SORT_LENGTH.0)));
+    let Some(head) = exe_bytes(exe, m.function, 16).filter(|_| lengths_ok && exe_word(exe, m.shift) == Some(li(6, MENU_SORT_SHIFT.0))) else {
+        log::warn!("{serial}: unexpected executable; the menu model fix left out");
+        return Vec::new();
+    };
+    let cond = Some((m.function, head.to_vec()));
+    let mut out: Vec<MemoryPatch> = m.lengths.iter().map(|&at| MemoryPatch::always(at, li(m.length_reg, MENU_SORT_LENGTH.1).to_le_bytes().to_vec(), cond.clone())).collect();
+    out.push(MemoryPatch::always(m.shift, li(6, MENU_SORT_SHIFT.1).to_le_bytes().to_vec(), cond));
+    out
+}
+
 /// `TAMER_MODEL_BUFFER` on each release.
 const TAMER_MODEL_BUFFERS: [(&str, u32); 3] = [("SLUS-01032", 0x801A_1398), ("SLES-02914", 0x801B_83E8), ("SLPS-01797", 0x801B_84A8)];
 
@@ -374,17 +429,22 @@ const ARMS_SHIPPED: [i16; 36] = [
 /// The wrists' z rotations among them (halfword indices into `ARMS_SHIPPED`).
 const WRISTS_Z: [usize; 2] = [14, 32];
 
-/// The hands fix (see the module notes): the arms' pose with both wrists'
-/// z rotation 0, written from the first wrist on, while it is as shipped.
-fn hands_patch(serial: &str) -> Option<MemoryPatch> {
-    let &(_, buffer) = TAMER_MODEL_BUFFERS.iter().find(|(s, _)| *s == serial)?;
-    let mut fixed = ARMS_SHIPPED;
+/// The arms' pose as 1.13.3 left it: both wrists' z rotation 0.
+fn arms_1_13_3() -> [i16; 36] {
+    let mut p = ARMS_SHIPPED;
     for i in WRISTS_Z {
-        fixed[i] = 0;
+        p[i] = 0;
     }
+    p
+}
+
+/// Puts the shipped wrists back where a state holds 1.13.3's pose (see the
+/// module notes), from the first wrist on.
+fn hands_restore_patch(serial: &str) -> Option<MemoryPatch> {
+    let &(_, buffer) = TAMER_MODEL_BUFFERS.iter().find(|(s, _)| *s == serial)?;
     let bytes = |p: &[i16]| p.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
     let at = buffer + ARMS_POSE;
-    Some(MemoryPatch::always(at + 2 * WRISTS_Z[0] as u32, bytes(&fixed[WRISTS_Z[0]..=WRISTS_Z[1]]), Some((at, bytes(&ARMS_SHIPPED)))))
+    Some(MemoryPatch::always(at + 2 * WRISTS_Z[0] as u32, bytes(&ARMS_SHIPPED[WRISTS_Z[0]..=WRISTS_Z[1]]), Some((at, bytes(&arms_1_13_3())))))
 }
 
 /// The script file on each release.
@@ -727,7 +787,8 @@ pub fn supported(serial: &str) -> bool {
 /// The patches for this release, or none for another release; the USA ones
 /// only when the executable is the one they were written for (logged).
 pub fn patches(serial: &str, exe: &PsxExe) -> Vec<MemoryPatch> {
-    let mut out: Vec<MemoryPatch> = hands_patch(serial).into_iter().collect();
+    let mut out: Vec<MemoryPatch> = hands_restore_patch(serial).into_iter().collect();
+    out.extend(menu_sort_patches(serial, exe));
     out.extend(trader_patches(serial, exe));
     if serial != SERIAL {
         return out;
@@ -791,6 +852,10 @@ mod tests {
             put(at, &old.to_le_bytes());
         }
         put(TRADERS[0].func, &words(&trader_shipped(&TRADERS[0])));
+        let m = &MENU_SORTS[0];
+        put(m.function, &words(&MENU_SORT_HEAD));
+        put(m.lengths[0], &li(m.length_reg, MENU_SORT_LENGTH.0).to_le_bytes());
+        put(m.shift, &li(6, MENU_SORT_SHIFT.0).to_le_bytes());
         PsxExe {
             pc: 0x800A_0000,
             gp: 0,
@@ -804,6 +869,12 @@ mod tests {
             text,
         }
     }
+
+    /// A stand-in for `renderDigiviceEntity`'s first words (the sort's guard).
+    const MENU_SORT_HEAD: [u32; 4] = [0x27BD_FF48, 0xAFBF_00B0, 0xAFB6_00A8, 0xAFB5_00A4];
+
+    /// The USA menu sort's patches: the length, the shift.
+    const MENU_SORT: usize = 2;
 
     /// Runs `padWithSpaces(buf, width, used)` (as `code`) on the reference
     /// interpreter: the bytes it wrote and the pointer it returned.
@@ -857,17 +928,18 @@ mod tests {
         let exe = usa_exe();
         assert!(supported("SLUS-01032") && supported("SLES-02914") && supported("SLPS-01797") && !supported("SLUS-01193"));
         let p = patches("SLUS-01032", &exe);
-        assert_eq!(p.len(), 1 + TRADER_RUNS + 3 + COLUMN_RUNS + SAVE_NAMES + 1 + TITLES.len());
-        // Europe and Japan: the hands (and the trader with their own executable).
+        assert_eq!(p.len(), 1 + MENU_SORT + TRADER_RUNS + 3 + COLUMN_RUNS + SAVE_NAMES + 1 + TITLES.len());
+        // Europe and Japan: the restored wrists (and the menu sort and the
+        // trader with their own executable).
         assert_eq!(patches("SLES-02914", &exe).len(), 1);
         assert!(patches("SLUS-01193", &exe).is_empty());
         // Another build of the executable keeps its jukebox (the battle
         // results fix checks the battle overlay in RAM instead).
         let mut other = usa_exe();
         other.text[(PAD_WITH_SPACES - other.load_addr) as usize] ^= 1;
-        assert_eq!(patches("SLUS-01032", &other).len(), 1 + TRADER_RUNS + 3 + COLUMN_RUNS + SAVE_NAMES);
+        assert_eq!(patches("SLUS-01032", &other).len(), 1 + MENU_SORT + TRADER_RUNS + 3 + COLUMN_RUNS + SAVE_NAMES);
         other.text[(TRADERS[0].func + 8 - other.load_addr) as usize] ^= 1;
-        assert_eq!(patches("SLUS-01032", &other).len(), 1 + 3 + COLUMN_RUNS + SAVE_NAMES);
+        assert_eq!(patches("SLUS-01032", &other).len(), 1 + MENU_SORT + 3 + COLUMN_RUNS + SAVE_NAMES);
 
         // The patches wait for the executable to be in RAM, then write.
         let bios = vec![0u8; 512 * 1024];
@@ -893,21 +965,56 @@ mod tests {
     }
 
     #[test]
-    fn the_wrists_are_straightened_once_the_pose_is_as_shipped() {
+    fn the_menus_sort_models_as_finely_as_the_field() {
+        let exe = usa_exe();
+        let m = &MENU_SORTS[0];
+        let bios = vec![0u8; 512 * 1024];
+        let mut psx = Psx::new(&bios, VideoStandard::Ntsc);
+        let mut p = menu_sort_patches("SLUS-01032", &exe);
+        assert_eq!(p.len(), MENU_SORT);
+        for x in &mut p {
+            x.apply(&mut psx.bus);
+        }
+        assert_eq!(psx.bus.peek32(m.shift), 0, "nothing written before the executable is in RAM");
+        for (i, w) in MENU_SORT_HEAD.iter().enumerate() {
+            psx.bus.poke32(m.function + 4 * i as u32, *w);
+        }
+        psx.bus.poke32(m.lengths[0], li(4, 9));
+        psx.bus.poke32(m.shift, li(6, 5));
+        for x in &mut p {
+            x.apply(&mut psx.bus);
+        }
+        assert_eq!(psx.bus.peek32(m.lengths[0]), 0x2404_000B); // addiu a0, zero, 11
+        assert_eq!(psx.bus.peek32(m.shift), 0x2406_0002); // addiu a2, zero, 2
+        // 2048 entries hold every depth up to 32767: AVSZ (depth / 4) >> 2.
+        assert_eq!(1u32 << MENU_SORT_LENGTH.1, 0x2000 / 4);
+        assert!((32767 / 4) >> MENU_SORT_SHIFT.1 < 1 << MENU_SORT_LENGTH.1);
+        // Another executable keeps its sort.
+        let mut other = usa_exe();
+        other.text[(m.shift - other.load_addr) as usize] ^= 1;
+        assert!(menu_sort_patches("SLUS-01032", &other).is_empty());
+    }
+
+    #[test]
+    fn the_wrists_of_1_13_3_are_put_back() {
         let bios = vec![0u8; 512 * 1024];
         let mut psx = Psx::new(&bios, VideoStandard::Ntsc);
         let at = 0x801B_83E8 + ARMS_POSE;
-        let mut p = hands_patch("SLES-02914").unwrap();
+        let mut p = hands_restore_patch("SLES-02914").unwrap();
+        let pose = |psx: &Psx| (0..36).map(|i| psx.bus.peek16(at + 2 * i) as i16).collect::<Vec<i16>>();
+        let put = |psx: &mut Psx, pose: &[i16]| {
+            for (i, v) in pose.iter().enumerate() {
+                psx.bus.poke16(at + 2 * i as u32, *v as u16);
+            }
+        };
+        // The shipped pose stays as it is.
+        put(&mut psx, &ARMS_SHIPPED);
         p.apply(&mut psx.bus);
-        assert_eq!(psx.bus.peek32(at), 0, "nothing written without the model");
-        for (i, v) in ARMS_SHIPPED.iter().enumerate() {
-            psx.bus.poke16(at + 2 * i as u32, *v as u16);
-        }
+        assert_eq!(pose(&psx), ARMS_SHIPPED);
+        // 1.13.3's gets the shipped wrists back.
+        put(&mut psx, &arms_1_13_3());
         p.apply(&mut psx.bus);
-        let pose: Vec<i16> = (0..36).map(|i| psx.bus.peek16(at + 2 * i) as i16).collect();
-        for (i, (&got, &shipped)) in pose.iter().zip(&ARMS_SHIPPED).enumerate() {
-            assert_eq!(got, if WRISTS_Z.contains(&i) { 0 } else { shipped }, "halfword {i}");
-        }
+        assert_eq!(pose(&psx), ARMS_SHIPPED);
         // The wrists in the file: bone 6's and bone 9's z rotation.
         assert_eq!(ARMS_POSE + 2 * WRISTS_Z[0] as u32, 0x3BB2);
         assert_eq!(ARMS_POSE + 2 * WRISTS_Z[1] as u32, 0x3BD6);
