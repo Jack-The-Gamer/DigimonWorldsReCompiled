@@ -505,11 +505,17 @@ fn anchored_groups(items: &[([i32; 4], u64)], width: i32, margin: i32) -> Vec<([
         // its frame and, with the battle item menu open, within a line of it,
         // which is the smaller one while the HUD's group has finisher letters).
         let under = |h: &[i32; 4]| out.iter().any(|(w, _, _)| spans(w) && first[&g] < first[w] && first[w] < first[h] && !spans(h) && holds(w, h));
+        // Drawn over this one later and sticking out of a group that held it
+        // before (all groups bigger than this one are placed): a box opened
+        // over a window's contents, not their panel (Digimon World 1's item
+        // description over the shop list: the cursor bar and the icons under
+        // it went with the description, which stays, and left the list).
+        let popup = |h: &[i32; 4]| first[h] > first[&g] && out.iter().any(|(e, _, _)| e != h && first[e] < first[&g] && holds(e, &g) && !holds(e, h));
         // The smallest group already placed that holds this one.
         let holder = out
             .iter()
             .enumerate()
-            .filter(|(_, (h, _, _))| holds(h, &g) && (!spans(h) || first[h] <= first[&g]) && !over(h))
+            .filter(|(_, (h, _, _))| holds(h, &g) && (!spans(h) || first[h] <= first[&g]) && !over(h) && !popup(h))
             .min_by_key(|(_, (h, _, _))| (under(h), size(h)))
             .map(|(j, _)| j);
         let (dx, span) = match holder {
@@ -640,7 +646,13 @@ fn group_members(items: &[([i32; 4], u64)], width: i32) -> (Vec<([i32; 4], u64)>
             // icons the window covers, would take the HUD's move).
             let (early, late) = if items[i].1 < items[j].1 { (i, j) } else { (j, i) };
             let covered = || holders.iter().any(|&w| items[w].1 > items[early].1 && items[w].1 < items[late].1 && boxes[w] != boxes[late] && inside(boxes[late], boxes[w]));
-            if ((items[i].1.abs_diff(items[j].1) <= RUN && !nested) || (overlap <= SLIVER && !small(a) && !small(b))) && !over[late] && !covered() {
+            // A window drawn later over the contents of another window drawn
+            // before them, and sticking out of it, doesn't join them (Digimon
+            // World 1's item description over the shop list touches the text
+            // of the row under it).
+            let window = |k: usize| boxes[k][1] - boxes[k][0] >= 15 && boxes[k][3] - boxes[k][2] >= 15;
+            let popup = || window(late) && holders.iter().any(|&w| items[w].1 < items[early].1 && boxes[w] != boxes[early] && boxes[w] != boxes[late] && inside(boxes[early], boxes[w]) && !inside(boxes[late], boxes[w]));
+            if ((items[i].1.abs_diff(items[j].1) <= RUN && !nested) || (overlap <= SLIVER && !small(a) && !small(b))) && !over[late] && !covered() && !popup() {
                 let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
                 parent[ri] = rj;
             }
@@ -1764,5 +1776,26 @@ mod tests {
         let g = anchored_groups(&[([8, 156, 15, 58], 1), ([60, 120, 20, 32], 2)], 320, 53);
         assert!(g.iter().all(|(_, dx, _)| *dx == -53));
     }
-}
 
+    #[test]
+    fn an_item_description_over_a_list_leaves_it_whole() {
+        // Digimon World 1's shop with an item's description open (Start): the
+        // list window near the right edge, its rows (text strips 256 wide from
+        // where the text starts, shadow first; icons), the cursor bar, then the
+        // description box over the list's last rows, centred, and its text.
+        let list = [[109, 290, 25, 150], [132, 387, 132, 144], [131, 386, 131, 143], [132, 387, 114, 126], [131, 386, 113, 125], [132, 387, 96, 108], [131, 386, 95, 107],
+            [132, 387, 78, 90], [131, 386, 77, 89], [132, 387, 60, 72], [131, 386, 59, 71], [132, 387, 42, 54], [131, 386, 41, 53],
+            [113, 129, 130, 146], [113, 129, 112, 128], [113, 129, 94, 110], [113, 129, 76, 92], [113, 129, 58, 74], [113, 129, 40, 56], [111, 279, 112, 128], [233, 253, 27, 34], [113, 133, 27, 34]];
+        let description = [[32, 287, 112, 130], [35, 287, 115, 127], [34, 286, 114, 126]];
+        let mut c = canvas_for_tests(Vec::new());
+        let mut seen = Remembered::new();
+        for round in 0..3 {
+            let moves: Vec<i32> = list.iter().chain(&description).map(|b| c.ui_shift(*b, false, &seen)[0].map_or(0, |d| d.0)).collect();
+            c.regroup(&mut seen);
+            if round > 0 {
+                assert!(moves[..list.len()].iter().all(|&d| d == 53), "{moves:?}");
+                assert!(moves[list.len()..].iter().all(|&d| d == 0), "{moves:?}");
+            }
+        }
+    }
+}
