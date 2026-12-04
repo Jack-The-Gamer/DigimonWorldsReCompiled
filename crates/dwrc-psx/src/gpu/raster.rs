@@ -234,7 +234,7 @@ impl Gpu {
         let drawn = verts;
         // Frame pieces: small unshaded ones (a window's corners), or untextured flat ones (a scroll bar's fill).
         let frame = !shaded && !floats && (!textured || (xmax - xmin <= super::wide::FRAME_PIECE && ymax - ymin <= super::wide::FRAME_PIECE));
-        if let Some(draws) = self.side_begin(if layer { self.draw_x1 - 1 } else { xmin }, xmax, ymin, ymax, ui, frame, semi) {
+        if let Some(draws) = self.side_begin(if layer { self.draw_x1 - 1 } else { xmin }, xmax, ymin, ymax, ui, !textured, frame, semi) {
             if layer {
                 let (lo, hi) = self.side.as_ref().map(|s| (s.lo, s.hi)).unwrap();
                 for v in verts.iter_mut() {
@@ -260,7 +260,7 @@ impl Gpu {
         if self.wide.is_some() && self.packet_addr != 0 {
             for mut b in self.take_beside() {
                 self.swap_vram(b.rect, &mut b.texels);
-                if self.side_begin(xmin + b.dx, xmax + b.dx, ymin, ymax, false, false, semi).is_some() {
+                if self.side_begin(xmin + b.dx, xmax + b.dx, ymin, ymax, false, false, false, semi).is_some() {
                     if let Some(s) = &mut self.side {
                         s.full = false;
                     }
@@ -283,7 +283,7 @@ impl Gpu {
         if textured && aligned && self.wide.is_some() {
             let traced = self.trace.as_ref().and_then(|t| t.last()).map(|p| (p.shift, p.ui));
             for dx in self.backdrop_copies(clut, (xmax - xmin, ymax - ymin), xmin, xmax - 1) {
-                if self.side_begin(xmin + dx, xmax + dx - 1, ymin, ymax - 1, false, false, semi).is_none() {
+                if self.side_begin(xmin + dx, xmax + dx - 1, ymin, ymax - 1, false, false, false, semi).is_none() {
                     continue;
                 }
                 let (x1, x2) = self.side.as_ref().map(|s| (s.x1, s.x2)).unwrap();
@@ -634,7 +634,7 @@ impl Gpu {
             return;
         }
         let frame = !floats && w <= super::wide::FRAME_PIECE && h <= super::wide::FRAME_PIECE;
-        if let Some(draws) = self.side_begin(if layer { self.draw_x1 - 1 } else { x0 }, x0 + w - 1, y0, y0 + h - 1, ui, frame, semi) {
+        if let Some(draws) = self.side_begin(if layer { self.draw_x1 - 1 } else { x0 }, x0 + w - 1, y0, y0 + h - 1, ui, !textured, frame, semi) {
             for (d, clip) in draws.into_iter().flatten() {
                 self.side_clip(clip);
                 let (lo, x1, x2, hi, full) = self.side.as_ref().map(|s| (s.lo, s.x1, s.x2, s.hi, s.full)).unwrap();
@@ -656,7 +656,7 @@ impl Gpu {
             let traced = self.trace.as_ref().and_then(|t| t.last()).map(|p| (p.shift, p.ui));
             for dx in self.backdrop_copies(clut, (w, h), x0, x0 + w - 1) {
                 let x0 = x0 + dx;
-                if self.side_begin(x0, x0 + w - 1, y0, y0 + h - 1, false, false, semi).is_none() {
+                if self.side_begin(x0, x0 + w - 1, y0, y0 + h - 1, false, false, false, semi).is_none() {
                     continue;
                 }
                 let (x1, x2) = self.side.as_ref().map(|s| (s.x1, s.x2)).unwrap();
@@ -710,7 +710,7 @@ impl Gpu {
         // Lines are never UI (games outline things in the scene with them),
         // but a window's border goes with its window (`Canvas::frame_shift`).
         let ui = false;
-        if let Some(draws) = self.side_begin(x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1), ui, true, semi) {
+        if let Some(draws) = self.side_begin(x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1), ui, false, true, semi) {
             for (d, clip) in draws.into_iter().flatten() {
                 self.side_clip(clip);
                 self.line_pass(x0 + d, y0, x1 + d, y1, c0, c1, shaded, semi);

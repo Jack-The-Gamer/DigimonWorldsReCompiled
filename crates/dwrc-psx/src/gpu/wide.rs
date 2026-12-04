@@ -148,6 +148,10 @@ pub(super) struct Canvas {
     homes: std::collections::HashMap<[i32; 4], (i32, Option<i32>)>,
     /// UI pieces drawn since the groups were last made, and how far each moved.
     drawn: Vec<([i32; 4], i32)>,
+    /// The untextured ones among them (window fills: what a frame goes with, see `frame_shift`).
+    fills: Vec<([i32; 4], i32)>,
+    /// The split of the last piece of `drawn` (see `groups`).
+    last_split: Option<i32>,
     /// Primitives drawn here since the last UI piece.
     since_ui: u32,
 }
@@ -245,6 +249,11 @@ impl Canvas {
         let (dx, split) = column(b, self.y2 - self.y1 + 1)
             .then_some((0, None))
             .or_else(|| self.homes.get(&b).copied())
+            // Text and its shadow: the same box 1 pixel apart, drawn one after
+            // the other, move together. Each by its own rules, Digimon World
+            // 1's finisher shout, growing in, was drawn twice: its shadow
+            // touched where it was drawn smaller before, the text didn't.
+            .or_else(|| self.drawn.last().filter(|(p, _)| *p != b && (0..4).all(|i| (p[i] - b[i]).abs() <= 1) && p[1] - p[0] == b[1] - b[0]).map(|&(_, dx)| (dx, self.last_split)))
             .or_else(|| holder().filter(|(g, _, s)| s.is_some() || !under(g)).map(|(_, dx, s)| (*dx, *s)))
             // A piece no group holds yet on a window drawn before it in this
             // picture (a window just opened: its contents go with it, not by
@@ -302,6 +311,7 @@ impl Canvas {
                 (dx, None)
             });
         self.drawn.push((b, dx));
+        self.last_split = split;
         match split {
             Some(at) if !semi && !small(b) => {
                 let side = if b[0] < at { -m } else { m };
@@ -313,20 +323,24 @@ impl Canvas {
 
     /// How far a piece of a window's frame moves (`b`: a line, or a small
     /// unshaded piece that is not UI): with the window it lies on or hugs,
-    /// the latest UI piece of at least 16×16 drawn in this picture that does
-    /// (pieces drawn on the window since, like its text, icons and cursor
-    /// bar, don't count), when the last UI piece was drawn at most `FRAME_RUN`
-    /// primitives before. Digimon World 1 draws a window as a rectangle, then
-    /// its border in lines, its corners in small pieces, its contents, and
-    /// lines in it (a scroll bar, the shop's amount box's rules); effects in
-    /// the scene that pass over the HUD are drawn apart from it and stay.
+    /// the latest untextured UI piece of at least 16×16 drawn in this picture
+    /// that does (pieces drawn on the window since, like its text, icons and
+    /// cursor bar, don't count), when the last UI piece was drawn at most
+    /// `FRAME_RUN` primitives before. Digimon World 1 draws a window as an
+    /// untextured rectangle, then its border in lines, its corners in small
+    /// pieces, its contents, and lines in it (a scroll bar, the shop's amount
+    /// box's rules); effects in the scene that pass over the HUD are drawn
+    /// apart from it and stay. So does the enemy HP readout of its battles
+    /// (lines and a digit, drawn right after the command icons): it floats in
+    /// the scene, and with the textured icons as a window it came apart when
+    /// it lay within `FRAME` of them.
     fn frame_shift(&self, b: [i32; 4]) -> i32 {
         if self.since_ui > FRAME_RUN {
             return 0;
         }
         let window = |g: &[i32; 4]| g[1] - g[0] >= 15 && g[3] - g[2] >= 15;
         let on = |g: &[i32; 4]| b[0] >= g[0] - FRAME && b[1] <= g[1] + FRAME && b[2] >= g[2] - FRAME && b[3] <= g[3] + FRAME;
-        self.drawn.iter().rev().find(|(g, _)| window(g) && on(g)).map_or(0, |&(_, dx)| dx)
+        self.fills.iter().rev().find(|(g, _)| window(g) && on(g)).map_or(0, |&(_, dx)| dx)
     }
 
     /// Vblank: the groups are made again from the recent pieces.
@@ -348,6 +362,7 @@ impl Canvas {
             }
         }
         self.drawn.clear();
+        self.fills.clear();
         // A piece of an earlier picture that this one drew something else over
         // is gone (a menu page switched to another: its text would join the new
         // page's for a few pictures). Drawn again, it finds its move in `seen`.
@@ -920,8 +935,10 @@ impl Gpu {
     /// `ymin..=ymax` (VRAM coordinates). Strips only: when it reaches past the
     /// drawing area's sides. Widescreen UI: always. Returns where to draw it
     /// (see `Draws`; set each one's clip with `side_clip`), or `None` when
-    /// there is no second pass.
-    pub(super) fn side_begin(&mut self, xmin: i32, xmax: i32, ymin: i32, ymax: i32, ui: bool, frame: bool, semi: bool) -> Option<Draws> {
+    /// there is no second pass. `fill`: an untextured UI piece (a window's
+    /// fill, which its frame goes with); `frame`: a piece of a frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn side_begin(&mut self, xmin: i32, xmax: i32, ymin: i32, ymax: i32, ui: bool, fill: bool, frame: bool, semi: bool) -> Option<Draws> {
         let (x1, y1, x2, y2) = (self.draw_x1, self.draw_y1, self.draw_x2, self.draw_y2);
         if y2 >= VRAM_H as i32 || x2 < x1 || y2 < y1 {
             return None;
@@ -974,6 +991,8 @@ impl Gpu {
                     groups: Vec::new(),
                     homes: Default::default(),
                     drawn: Vec::new(),
+                    fills: Vec::new(),
+                    last_split: None,
                     since_ui: 0,
                 };
                 if full {
@@ -989,7 +1008,11 @@ impl Gpu {
         let b = [xmin - x1, xmax - x1, ymin - y1, ymax - y1];
         canvas.since_ui = if ui { 0 } else { canvas.since_ui.saturating_add(1) };
         let mut draws = if ui {
-            canvas.ui_shift(b, semi, &w.seen)
+            let d = canvas.ui_shift(b, semi, &w.seen);
+            if fill {
+                canvas.fills.extend(canvas.drawn.last().copied());
+            }
+            d
         } else if frame && full {
             [Some((canvas.frame_shift(b), None)), None]
         } else {
@@ -1420,7 +1443,7 @@ mod tests {
     }
 
     fn canvas_for_tests(groups: Vec<([i32; 4], i32, Option<i32>)>) -> Canvas {
-        Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups, homes: Default::default(), drawn: Vec::new(), since_ui: 0 }
+        Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups, homes: Default::default(), drawn: Vec::new(), fills: Vec::new(), last_split: None, since_ui: 0 }
     }
 
     #[test]
@@ -1654,9 +1677,9 @@ mod tests {
 
     #[test]
     fn a_window_frame_goes_with_its_fill() {
-        let mut c = Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups: Vec::new(), homes: Default::default(), drawn: Vec::new(), since_ui: 0 };
+        let mut c = canvas_for_tests(Vec::new());
         // The fill moved left, then its border (a line just outside it) and a corner.
-        c.drawn.push(([19, 159, 183, 221], -53));
+        c.fills.push(([19, 159, 183, 221], -53));
         c.since_ui = 1;
         assert_eq!(c.frame_shift([15, 15, 184, 219]), -53);
         c.since_ui = 16;
@@ -1676,8 +1699,36 @@ mod tests {
     }
 
     #[test]
+    fn the_enemy_hp_readout_beside_the_command_icons_stays() {
+        // Digimon World 1's battle: the command icons (textured) moved left, then
+        // the enemy HP readout (a box of lines and a digit, its pointer line)
+        // drawn right after them, a few pixels away: it floats in the scene.
+        let mut c = canvas_for_tests(Vec::new());
+        for b in [[17, 28, 20, 52], [28, 123, 20, 52], [20, 36, 23, 39], [21, 165, 55, 67]] {
+            c.drawn.push((b, -53));
+        }
+        c.since_ui = 1;
+        for b in [[111, 119, 34, 42], [57, 57, 44, 49], [57, 110, 49, 49], [57, 111, 43, 43], [111, 111, 43, 49], [37, 57, 49, 69]] {
+            assert_eq!(c.frame_shift(b), 0, "{b:?}");
+        }
+    }
+
+    #[test]
+    fn text_and_its_shadow_move_together() {
+        // Digimon World 1's finisher shout growing in: its shadow touches the
+        // group of a smaller picture of it (which stays), the text, a pixel up
+        // and left, doesn't (it would go to the edge).
+        let mut c = canvas_for_tests(vec![([44, 116, 97, 105], 0, None)]);
+        let seen = Remembered::default();
+        assert_eq!(c.ui_shift([21, 140, 85, 96], false, &seen)[0], Some((0, None)));
+        assert_eq!(c.ui_shift([20, 139, 84, 95], false, &seen)[0], Some((0, None)));
+        // A box of another width, or further away, goes by its own rules.
+        assert_eq!(c.ui_shift([20, 120, 70, 83], false, &seen)[0], Some((-53, None)));
+    }
+
+    #[test]
     fn pieces_drawn_over_are_forgotten() {
-        let mut c = Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups: Vec::new(), homes: Default::default(), drawn: Vec::new(), since_ui: 0 };
+        let mut c = canvas_for_tests(Vec::new());
         let mut seen = Remembered::new();
         // A menu page: a window across the screen, a line of text in it near the left.
         c.ui_shift([14, 305, 34, 220], false, &seen);
@@ -1696,7 +1747,7 @@ mod tests {
         // Digimon World 1's chart detail page: the menu window, its tabs on
         // top of it near the left edge, a panel near the left edge in it, a
         // frame in the panel, then the detail box with the window's bounds.
-        let mut c = Canvas { x1: 0, y1: 0, x2: 319, y2: 239, margin: 53, px: Vec::new(), used: 0, full: true, stretch: false, boxes: Vec::new(), seq: 0, groups: Vec::new(), homes: Default::default(), drawn: Vec::new(), since_ui: 0 };
+        let mut c = canvas_for_tests(Vec::new());
         let mut seen = Remembered::new();
         let picture = [[14, 305, 34, 220], [15, 266, 16, 32], [16, 39, 36, 215], [19, 36, 39, 56], [14, 305, 34, 220], [28, 105, 43, 212]];
         let mut moves = Vec::new();
