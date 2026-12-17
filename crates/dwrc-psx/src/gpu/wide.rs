@@ -963,7 +963,7 @@ impl Gpu {
             if !w.ui.as_ref().is_some_and(|r| r.insets) {
                 return None;
             }
-            let i = w.canvases.iter().position(|c| c.full && x1 >= c.x1 && x2 <= c.x2 && y1 >= c.y1 && y2 <= c.y2)?;
+            let i = (0..w.canvases.len()).filter(|&i| { let c = &w.canvases[i]; c.full && x1 >= c.x1 && x2 <= c.x2 && y1 >= c.y1 && y2 <= c.y2 }).max_by_key(|&i| w.canvases[i].used)?;
             let mut canvas = w.canvases.swap_remove(i);
             let dx = canvas.ui_shift([x1 - canvas.x1, x2 - canvas.x1, y1 - canvas.y1, y2 - canvas.y1], true, &w.seen)[0].map_or(0, |d| d.0);
             self.side = Some(Side { canvas, lo: x1 + dx, hi: x2 + dx, x1: x1 + dx, x2: x2 + dx, full: true, lo0: x1 + dx, hi0: x2 + dx });
@@ -1150,7 +1150,7 @@ impl Gpu {
         let mut done: Vec<usize> = Vec::new();
         if let Some((sx, sy)) = from {
             let (sx, sy) = (sx as i32, sy as i32);
-            let src = wd.canvases.iter().position(|c| sx >= c.x1 && sx + w - 1 <= c.x2 && sy >= c.y1 && sy + h - 1 <= c.y2);
+            let src = (0..wd.canvases.len()).filter(|&i| { let c = &wd.canvases[i]; sx >= c.x1 && sx + w - 1 <= c.x2 && sy >= c.y1 && sy + h - 1 <= c.y2 }).max_by_key(|&i| wd.canvases[i].used);
             if let Some(si) = src {
                 let s = &wd.canvases[si];
                 let whole = sx == s.x1 && w == s.width();
@@ -1199,7 +1199,7 @@ impl Gpu {
     pub fn ui_origin(&self, x: i32, y: i32) -> i32 {
         let d = self.latched;
         let Some(w) = self.wide.as_ref().filter(|w| w.ui.is_some()) else { return x };
-        let Some(c) = w.canvases.iter().find(|c| c.full && c.x1 == d.x as i32 && c.y1 <= d.y as i32 && d.y as i32 <= c.y2) else { return x };
+        let Some(c) = w.canvases.iter().filter(|c| c.full && c.x1 == d.x as i32 && c.y1 <= d.y as i32 && d.y as i32 <= c.y2).max_by_key(|c| c.used) else { return x };
         let (m, ay) = (c.margin, y + d.y as i32 - c.y1);
         let at = |g: &[i32; 4], dx: i32| x >= g[0] + dx && x <= g[1] + dx && ay >= g[2] && ay <= g[3];
         for (g, dx, split) in &c.groups {
@@ -1216,10 +1216,14 @@ impl Gpu {
 
     /// The canvas row beside (and, with Widescreen UI, under) the display at
     /// `x, y`, `width` wide with `margin` columns each side: (row pixels,
-    /// whole row) per row, `None` without a matching canvas.
+    /// whole row) per row, `None` without a matching canvas. Of several, the
+    /// one drawn in last: an area of another size left behind lies under the
+    /// display too (Digimon World 2's title is drawn in a 480-line area, its
+    /// game in 240-line ones; the title's canvas, black once the game cleared
+    /// VRAM, hid the whole picture with Widescreen UI).
     pub(super) fn wide_row<'a>(&'a self, x: u32, y: u32, width: u32, margin: u32) -> Option<(bool, impl Fn(u32) -> &'a [u16] + 'a)> {
         let w = self.wide.as_ref()?;
-        let c = w.canvases.iter().find(|c| c.x1 == x as i32 && c.width() == width as i32 && c.margin == margin as i32 && c.y1 <= y as i32 && y as i32 <= c.y2)?;
+        let c = w.canvases.iter().filter(|c| c.x1 == x as i32 && c.width() == width as i32 && c.margin == margin as i32 && c.y1 <= y as i32 && y as i32 <= c.y2).max_by_key(|c| c.used)?;
         let stride = c.stride();
         Some((c.full, move |row: u32| -> &'a [u16] {
             let r = (y + row) as i32 - c.y1;
@@ -1585,6 +1589,22 @@ mod tests {
         // VRAM is as the game left it, and the picture was used once.
         assert!(gpu.vram[768..832].iter().all(|&p| p == 0x0101));
         assert!(gpu.wide.as_ref().unwrap().beside.is_empty());
+    }
+
+    #[test]
+    fn the_display_shows_the_area_drawn_in_last() {
+        let mut gpu = Gpu::new(crate::VideoStandard::Ntsc);
+        gpu.set_widescreen(Some((4, 3)));
+        gpu.set_widescreen_ui(Some(UiRules::default()));
+        // A red box in a 480-line area (a title screen), then a blue one in a 240-line area at the same place.
+        for (bottom, colour) in [(479, 0x0000FF), (239, 0xFF0000)] {
+            for v in [0xE300_0000, 0xE400_0000 | bottom << 10 | 319, 0xE500_0000, 0x6000_0000 | colour, 10 << 16 | 10, 20 << 16 | 20] {
+                gpu.gp0(v);
+            }
+        }
+        let (full, row) = gpu.wide_row(0, 0, 320, 53).unwrap();
+        assert!(full);
+        assert_eq!(row(20)[53 + 15] & 0x7FFF, 0x7C00);
     }
 
     #[test]
